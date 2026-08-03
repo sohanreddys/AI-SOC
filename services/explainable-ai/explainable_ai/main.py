@@ -1,0 +1,66 @@
+"""FastAPI service: `GET /explain/{detection_id}` -- the on-demand,
+request/response shape this capability actually needs (compute a real
+SHAP explanation and, optionally, a real LLM call, for one specific
+alert an analyst just clicked into), unlike `feature-store`/
+`model-monitor`'s passive SQLite-write-then-read integration -- this is
+why explainable-ai runs its own service rather than writing to a shared
+file another service polls. `soc-dashboard-api` proxies to this service
+(see that service's `app/routers/explain.py`) so the frontend still only
+talks to one API origin.
+
+Run with: `uvicorn explainable_ai.main:app --port 8002`
+"""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import FastAPI, HTTPException
+
+from .config import load_settings
+from .historical_comparison import OfflineFeatureStore
+from .detection_lookup import find_detection_and_event
+from .pipeline import ExplanationEngine
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("explainable_ai.main")
+
+app = FastAPI(title="AI-SOC Explainable AI", version="1.0.0")
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    settings = load_settings()
+    offline_store = None
+    if settings.feature_store_db.exists():
+        from feature_store.config import OfflineStoreSettings
+
+        offline_store = OfflineFeatureStore(OfflineStoreSettings(sqlite_path=settings.feature_store_db))
+    else:
+        logger.warning(
+            "feature-store database not found at %s -- historical comparison will be unavailable "
+            "until feature-store has written some data there", settings.feature_store_db,
+        )
+
+    app.state.settings = settings
+    app.state.engine = ExplanationEngine(models_dir=settings.models_dir, offline_store=offline_store)
+    logger.info("explainable-ai ready — models_dir=%s feature_store=%s", settings.models_dir, bool(offline_store))
+
+
+@app.get("/healthz")
+def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/explain/{detection_id}")
+def explain(detection_id: str) -> dict:
+    settings = app.state.settings
+    detections_path = settings.logs_dir / "detections" / "detections.jsonl"
+    normalized_path = settings.logs_dir / "normalized" / "normalized_events.jsonl"
+
+    detection, normalized_event = find_detection_and_event(detections_path, normalized_path, detection_id)
+    if detection is None:
+        raise HTTPException(status_code=404, detail=f"no detection found with id {detection_id!r}")
+
+    explanation = app.state.engine.explain(detection, normalized_event)
+    return explanation.to_dict()

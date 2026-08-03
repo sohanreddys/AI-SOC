@@ -1,0 +1,74 @@
+# AI-SOC Log Collection Engine — Linux container configuration
+#
+# unified_log, auth_log, and crash_report are macOS Unified Logging /
+# Crash Reporter based and simply don't exist on Linux — disabled here,
+# not "best-effort adapted," since silently no-op'ing them would look like
+# a working collector producing nothing rather than an honest absence.
+# process_monitor and network_monitor are psutil-based and genuinely
+# cross-platform — this container's real signal source. file_monitor
+# (watchdog, inotify-backed on Linux) also works, but its watched paths
+# need to be Linux persistence locations, not macOS ones — adjusted below.
+#
+# See docker-compose.yml and DEPLOYMENT.md for why this container needs
+# `pid: host` and `network_mode: host` to see anything meaningful: without
+# them, process_monitor/network_monitor only observe this container's own
+# process and network namespace, not the actual host's — the same
+# host-visibility requirement every real endpoint agent (Wazuh's agent,
+# Falco, osquery) has when containerized.
+
+host_id: auto
+log_level: INFO
+
+sink:
+  output_dir: "/data/logs/raw"
+  base_filename: events
+  max_bytes: 52428800
+  rotate_interval_seconds: 86400
+  backup_count: 14
+  max_queue_size: 10000
+  console_mirror: false
+
+collectors:
+  unified_log:
+    enabled: false   # macOS-only (Unified Logging)
+
+  auth_log:
+    enabled: false   # macOS-only (Unified Logging auth subsystem)
+
+  process_monitor:
+    enabled: true
+    options:
+      poll_interval_seconds: 2.0
+
+  network_monitor:
+    enabled: true
+    options:
+      poll_interval_seconds: 2.0
+
+  file_monitor:
+    enabled: true
+    options:
+      watch_paths:
+        - "/etc/cron.d"
+        - "/etc/systemd/system"
+        - "/etc/hosts"
+
+  crash_report:
+    enabled: false   # macOS Crash Reporter-only
+
+  packet_capture:
+    enabled: false   # needs tshark + NET_ADMIN/NET_RAW capability — see DEPLOYMENT.md
+    options:
+      interface: eth0
+      bpf_filter: ""
+
+  zeek:
+    enabled: false   # flip on once the zeek service (docker-compose.yml) is writing to the shared volume
+    options:
+      log_dir: /data/zeek-logs
+      watch_files:
+        - conn.log
+        - dns.log
+        - http.log
+        - ssl.log
+      poll_interval_seconds: 0.5

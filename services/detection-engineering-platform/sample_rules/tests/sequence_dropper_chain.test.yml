@@ -1,0 +1,31 @@
+rule_id: SEQUENCE-DROPPER-CHAIN-001
+cases:
+  - name: correct order (download, execute, persist) fires
+    events:
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: process_start, host: h1, timestamp: "2026-08-01T03:01:00Z"}
+      - {event_type: file_created, host: h1, description: "wrote to LaunchAgents", timestamp: "2026-08-01T03:02:00Z"}
+    expect: match
+  - name: wrong order (execute before download) never fires
+    events:
+      - {event_type: process_start, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:01:00Z"}
+      - {event_type: file_created, host: h1, description: "wrote to LaunchAgents", timestamp: "2026-08-01T03:02:00Z"}
+    expect: no_match
+  - name: persist before execute never fires
+    events:
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: file_created, host: h1, description: "wrote to LaunchAgents", timestamp: "2026-08-01T03:01:00Z"}
+      - {event_type: process_start, host: h1, timestamp: "2026-08-01T03:02:00Z"}
+    expect: no_match
+  - name: only two of three steps never fires
+    events:
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: process_start, host: h1, timestamp: "2026-08-01T03:01:00Z"}
+    expect: no_match
+  - name: correct order outside the ten-minute window never fires
+    events:
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: process_start, host: h1, timestamp: "2026-08-01T03:05:00Z"}
+      - {event_type: file_created, host: h1, description: "wrote to LaunchAgents", timestamp: "2026-08-01T03:15:00Z"}
+    expect: no_match

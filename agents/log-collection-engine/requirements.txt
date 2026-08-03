@@ -1,0 +1,6 @@
+psutil>=5.9,<6
+watchdog>=4.0,<5
+PyYAML>=6.0,<7
+
+# dev/test only
+pytest>=8.0,<9

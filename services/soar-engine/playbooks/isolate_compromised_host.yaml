@@ -1,0 +1,32 @@
+# Reverse shell or active malware behavior on a host is the clearest
+# "get it off the network now" case -- isolate_endpoint is destructive
+# enough (it cuts the host off from everything but the management
+# allowlist) that it stays approval-gated even at critical severity;
+# the notification goes out regardless of whether the isolation itself
+# succeeds, since an analyst needs to know either way.
+playbook_id: isolate-compromised-host
+name: Isolate compromised host
+description: >
+  Network-isolates a host showing reverse-shell or malware behavior at
+  critical severity, and notifies the SOC channel.
+trigger_match: all
+conditions:
+  - field: category
+    operator: in
+    value: [reverse_shell, malware_behavior]
+  - field: severity
+    operator: "=="
+    value: critical
+steps:
+  - step_id: isolate
+    action: isolate_endpoint
+    params:
+      host: "{{detection.host}}"
+    requires_approval: true
+    description: Block all network traffic on the host except the management allowlist
+  - step_id: notify
+    action: notify_slack
+    params:
+      message: "Isolation triggered for {{detection.host}} ({{detection.category}}, {{detection.severity}})"
+    requires_approval: false
+    description: Notify the SOC channel of the containment action

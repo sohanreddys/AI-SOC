@@ -1,0 +1,20 @@
+id: CUSTOM-MASQUERADE-001
+title: Process masquerading as a system binary from a hidden directory
+type: custom
+status: enabled
+level: high
+description: >
+  A process whose executable lives in a hidden directory (a leading dot
+  component) but whose name mimics a common system binary -- attackers
+  frequently drop payloads named "launchd"/"kernel_task"/etc. to blend
+  into a process list at a glance.
+author: detection-engineering-platform
+tags: [defense-evasion]
+condition:
+  event_type: process_start
+  process.name: [launchd, kernel_task, syslogd, sh]
+  process.exe|contains: '/.'
+mitre:
+  - {technique_id: T1036, technique_name: Masquerading, tactic: Defense Evasion, confidence: high}
+false_positives:
+  - Legitimate tooling that happens to run from a dotfile-managed directory (e.g. a dotfiles-based dev environment)

@@ -1,0 +1,30 @@
+rule_id: CORRELATION-DOWNLOAD-EXEC-001
+cases:
+  - name: download and tmp execution both present fires (order doesn't matter)
+    events:
+      - {event_type: process_start, host: h1, process: {exe: /tmp/payload}, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:01:00Z"}
+    expect: match
+  - name: download only does not fire
+    events:
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+    expect: no_match
+  - name: tmp execution only does not fire
+    events:
+      - {event_type: process_start, host: h1, process: {exe: /tmp/payload}, timestamp: "2026-08-01T03:00:00Z"}
+    expect: no_match
+  - name: execution from a non-tmp path does not satisfy the execution pattern
+    events:
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: process_start, host: h1, process: {exe: /usr/local/bin/tool}, timestamp: "2026-08-01T03:01:00Z"}
+    expect: no_match
+  - name: different hosts do not correlate together
+    events:
+      - {event_type: file_downloaded, host: hostA, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: process_start, host: hostB, process: {exe: /tmp/payload}, timestamp: "2026-08-01T03:00:10Z"}
+    expect: no_match
+  - name: events outside the five-minute window do not correlate
+    events:
+      - {event_type: file_downloaded, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: process_start, host: h1, process: {exe: /tmp/payload}, timestamp: "2026-08-01T03:10:00Z"}
+    expect: no_match

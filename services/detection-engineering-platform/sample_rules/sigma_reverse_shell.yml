@@ -1,0 +1,23 @@
+title: Reverse shell via netcat
+id: SIGMA-REVSHELL-001
+status: stable
+level: high
+description: >
+  Detects netcat/ncat invoked with -e (or equivalent), the classic
+  "spawn a shell over this socket" reverse-shell pattern.
+author: detection-engineering-platform
+tags:
+  - attack.execution
+  - attack.command-and-control
+  - attack.t1059.004
+logsource:
+  category: process_creation
+detection:
+  selection:
+    process.name: [nc, ncat, netcat]
+    process.cmdline|contains: '-e'
+  filter:
+    process.cmdline|contains: '--exec-help'
+  condition: selection and not filter
+falsepositives:
+  - Legitimate netcat usage for file transfer or debugging (rare with -e specifically)

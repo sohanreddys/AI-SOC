@@ -1,0 +1,8 @@
+# No third-party runtime dependencies — the entire normalization pipeline
+# (dispatch, MITRE pattern matching, risk scoring, rotation/gzip) is pure
+# standard library. Worth stating explicitly: fewer runtime dependencies is
+# fewer things that can break a 24/7 service, and this component's job
+# (dict in, dict out) genuinely doesn't need more than that.
+
+# dev/test only
+pytest>=8.0,<9

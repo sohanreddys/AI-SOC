@@ -1,0 +1,28 @@
+id: BEHAVIORAL-PERSIST-BEACON-001
+title: Persistence write combined with repeated outbound connections
+type: behavioral
+status: enabled
+level: critical
+description: >
+  A host that both wrote a persistence artifact AND made several
+  outbound connections within fifteen minutes looks like a dropper that
+  has already started beaconing to its command-and-control -- neither
+  signal alone is conclusive, but the combination is.
+author: detection-engineering-platform
+tags: [persistence, command-and-control]
+group_by: [host]
+window_seconds: 900
+metrics:
+  - name: persistence_writes
+    condition:
+      event_type: file_created
+      description|contains: LaunchAgents
+  - name: network_connections
+    condition:
+      event_type: connection_open
+rule: "persistence_writes >= 1 and network_connections >= 5"
+mitre:
+  - {technique_id: T1547.011, technique_name: Boot or Logon Autostart Execution, tactic: Persistence, confidence: high}
+  - {technique_id: T1071, technique_name: Application Layer Protocol, tactic: Command and Control, confidence: medium}
+false_positives:
+  - A legitimate application that both installs a LaunchAgent and is naturally network-chatty (e.g. a sync client)

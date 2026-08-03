@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-base-700/60;
+  }
+  body {
+    @apply antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+  ::selection {
+    @apply bg-accent-500/30;
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-base-900;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply bg-base-700 rounded-full;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-base-600;
+  }
+}
+
+@layer components {
+  .panel {
+    @apply bg-base-900 border border-base-700/60 rounded-lg shadow-panel;
+  }
+  .panel-title {
+    @apply text-xs font-mono uppercase tracking-wider text-base-400 px-4 pt-3.5 pb-1;
+  }
+}

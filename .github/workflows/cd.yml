@@ -1,0 +1,105 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:   # manual trigger, e.g. to re-deploy without a new commit
+
+permissions:
+  contents: read
+  packages: write   # needed to push to GHCR
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # Runs CI's own workflow as a required check via branch protection
+  # (Settings -> Branches) rather than duplicating test steps here —
+  # this workflow assumes ci.yml has already passed for the commit being
+  # built. Building on a commit that hasn't been tested defeats the point
+  # of having CI at all.
+
+  build-and-push:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: log-collection-engine
+            context: agents/log-collection-engine
+          - name: log-normalization-engine
+            context: services/log-normalization-engine
+          - name: threat-detection-engine
+            context: services/threat-detection-engine
+          - name: ai-engine
+            context: services/ai-engine
+          - name: llm-security-analyst
+            context: services/llm-security-analyst
+          - name: soc-dashboard-api
+            context: services/soc-dashboard-api
+          - name: soc-dashboard
+            context: services/soc-dashboard
+          - name: event-pipeline
+            context: services/event-pipeline
+          - name: alert-engine
+            context: services/alert-engine
+          - name: threat-intel-engine
+            context: services/threat-intel-engine
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.name }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=tag
+            type=sha,format=short
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.context }}
+          cache-to: type=gha,scope=${{ matrix.context }},mode=max
+
+  # Gated behind a GitHub Environment with required reviewers (Settings ->
+  # Environments -> production -> "Required reviewers") -- a push to main
+  # builds and pushes images automatically above, but nothing rolls out to
+  # a real host without a human clicking approve here. Assumes a
+  # production host reachable over SSH with Docker + this repo's
+  # docker-compose.yml already checked out; DEPLOY_HOST/DEPLOY_SSH_KEY are
+  # repo secrets this workflow does not define values for -- see
+  # DEPLOYMENT.md for what to configure before enabling this job for real.
+  deploy:
+    needs: [build-and-push]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            cd /opt/aisoc
+            git pull --ff-only
+            docker compose pull
+            docker compose up -d --remove-orphans
+            docker image prune -f

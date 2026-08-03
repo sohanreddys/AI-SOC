@@ -1,0 +1,54 @@
+# AI-SOC Endpoint Telemetry Framework — Linux configuration (PLACEHOLDER)
+#
+# Not loaded by default (main.py always loads plugins.yaml unless
+# --config points elsewhere) -- this file documents the seam
+# ARCHITECTURE.md §3 describes for a future Linux backend, it does not
+# make one exist. Every plugin currently in etf/plugins/registry.py
+# declares `supported_platforms=frozenset({"darwin"})` (except
+# wazuh_bridge, which is already platform-agnostic since it just tails a
+# JSONL file the Wazuh agent writes on any OS) -- resolve_plugins("linux")
+# today returns only wazuh_bridge, honestly, rather than silently no-oping
+# collectors that don't exist yet.
+#
+# Building this out for real means adding Linux-manifested plugins (e.g.
+# auditd/eBPF-backed process_exec, inotify-backed file_activity,
+# systemd-unit-backed scheduled_task/launch_daemon equivalents) to
+# etf/plugins/ and registering them in registry.py -- the same one-file-
+# plus-one-registry-line seam already used for every macOS plugin. See
+# docs/FUTURE_SCOPE.md.
+
+host_id: auto
+log_level: INFO
+
+sink:
+  output_dir: "../../logs/raw"
+  base_filename: etf_events
+  max_bytes: 52428800
+  rotate_interval_seconds: 86400
+  backup_count: 14
+  max_queue_size: 10000
+  console_mirror: false
+
+dedup:
+  enabled: true
+  window_seconds: 5.0
+  max_tracked: 50000
+
+correlation:
+  persistence_detector:
+    enabled: true
+    window_seconds: 30.0
+    max_tracked: 5000
+
+esf:
+  prefer_real: false   # no Linux ESF-equivalent backend implemented yet -- polyfill
+                        # methods themselves are also darwin-specific (codesign,
+                        # system_profiler), so this stays honestly inert on Linux
+                        # until real Linux plugins exist.
+
+plugins:
+  wazuh_bridge:
+    enabled: false
+    options:
+      alerts_path: "/var/ossec/logs/alerts/alerts.json"   # real default path on Linux agents
+      poll_interval_seconds: 0.5

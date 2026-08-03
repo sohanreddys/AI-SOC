@@ -1,0 +1,7 @@
+pydantic>=2.6,<3
+anthropic>=0.40,<1
+openai>=1.40,<2
+requests>=2.31,<3
+
+# dev/test only
+pytest>=8.0,<9

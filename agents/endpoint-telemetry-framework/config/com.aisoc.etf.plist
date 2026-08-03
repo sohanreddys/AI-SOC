@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Same launchd rationale as log-collection-engine's plist (see that
+  file's own comment): KeepAlive+RunAtLoad give crash-restart and
+  boot/login start for free, which cron and a bare `nohup ... &` don't.
+  Placeholders (__PYTHON_BIN__, __WORKDIR__) are filled in by
+  scripts/install_service.sh — this file is a template, not run as-is.
+
+  This is a LaunchAgent (runs as the logged-in user,
+  ~/Library/LaunchAgents) by design: it only needs the privileges the
+  default-enabled plugins need. `launch_daemon` (reads root-owned
+  /Library/LaunchDaemons reliably) is disabled by default in
+  config/plugins.yaml for exactly this reason -- enable it only after
+  installing this same plist as a LaunchDaemon in /Library/LaunchDaemons
+  instead (see README.md).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.aisoc.etf</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON_BIN__</string>
+        <string>-m</string>
+        <string>etf.main</string>
+        <string>--config</string>
+        <string>__WORKDIR__/config/plugins.yaml</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__WORKDIR__</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>__WORKDIR__/../../logs/etf.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__WORKDIR__/../../logs/etf.stderr.log</string>
+</dict>
+</plist>

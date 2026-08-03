@@ -1,0 +1,6 @@
+# No third-party runtime dependencies — same reasoning as the normalization
+# engine: rule matching, windowed correlation, risk scoring, and rotation
+# are all pure standard library.
+
+# dev/test only
+pytest>=8.0,<9

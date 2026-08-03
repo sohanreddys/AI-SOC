@@ -1,0 +1,216 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A second push to the same PR cancels the still-running CI for the first
+# one -- no point finishing a test run for a diff that's already stale.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Services with no external dependency beyond what the test suite
+  # starts for itself (local HTTP servers, aiosmtpd, sqlite, chroma, ...)
+  # -- see each service's own README for what its tests actually exercise.
+  # Runs on ubuntu-latest: none of these need macOS, unlike
+  # log-collection-engine below, which does and gets its own job for it.
+  # ---------------------------------------------------------------------
+  test-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - services/log-normalization-engine
+          - services/threat-detection-engine
+          - services/ai-engine
+          - services/llm-security-analyst
+          - services/event-pipeline
+          - services/alert-engine
+          - services/threat-intel-engine
+          - services/dataset-pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ${{ matrix.service }}/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.service }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests
+        working-directory: ${{ matrix.service }}
+        env:
+          # Passed through only if the repo has them configured (Settings
+          # -> Secrets) -- unset is fine, every LLM-calling test path
+          # degrades to its documented fallback behavior without a key
+          # rather than failing (see ai-engine/llm-security-analyst READMEs).
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python -m pytest -q
+
+  # Unified Logging, launchd, and (in its own live-verification, not this
+  # suite) macOS-only collectors -- this is the one service in the repo
+  # that genuinely requires a macOS runner, not just a preference.
+  test-log-collection-engine:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: agents/log-collection-engine/requirements.txt
+      - name: Install dependencies
+        working-directory: agents/log-collection-engine
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run tests
+        working-directory: agents/log-collection-engine
+        run: python -m pytest -q
+
+  # soc-dashboard-api's test_live_notifier.py needs a real Redis to
+  # publish/subscribe against -- a GitHub Actions service container, not
+  # a mock, same "test real behavior" standard as every other suite here.
+  test-soc-dashboard-api:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/soc-dashboard-api/requirements.txt
+      - name: Install dependencies
+        working-directory: services/soc-dashboard-api
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run tests
+        working-directory: services/soc-dashboard-api
+        run: python -m pytest -q
+
+  # storage-layer's suite is parametrized across real SQLite *and* real
+  # PostgreSQL, plus real MongoDB and real Elasticsearch for their own
+  # domains -- see that service's README for why none of the four
+  # backends it supports are mocked in tests.
+  test-storage-layer:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: aisoc_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+      mongo:
+        image: mongo:7
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --eval 'db.runCommand({ping:1})'"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "curl -sf http://localhost:9200/_cluster/health"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/storage-layer/requirements.txt
+      - name: Install dependencies
+        working-directory: services/storage-layer
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run tests
+        working-directory: services/storage-layer
+        env:
+          AISOC_POSTGRES_DSN: postgresql://postgres@localhost:5432/aisoc_test
+          AISOC_MONGO_URI: mongodb://localhost:27017
+          AISOC_ELASTICSEARCH_HOSTS: http://localhost:9200
+        run: python -m pytest -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/soc-dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: services/soc-dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+  # Confirms every Dockerfile in the repo actually builds -- not pushed
+  # anywhere here (see cd.yml for that), just proof the image compiles on
+  # a clean runner the same way it would for a real deploy.
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: [test-python, test-log-collection-engine, test-soc-dashboard-api, test-storage-layer, frontend]
+    strategy:
+      fail-fast: false
+      matrix:
+        context:
+          - agents/log-collection-engine
+          - services/log-normalization-engine
+          - services/threat-detection-engine
+          - services/ai-engine
+          - services/llm-security-analyst
+          - services/soc-dashboard-api
+          - services/soc-dashboard
+          - services/event-pipeline
+          - services/alert-engine
+          - services/threat-intel-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.context }}
+          cache-to: type=gha,scope=${{ matrix.context }},mode=max

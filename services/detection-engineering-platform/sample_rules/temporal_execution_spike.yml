@@ -1,0 +1,23 @@
+id: TEMPORAL-EXEC-SPIKE-001
+title: Spike in process execution rate vs. this host's own baseline
+type: temporal
+mode: baseline_deviation
+status: enabled
+level: medium
+description: >
+  Flags a host whose process-start rate in the last five minutes is a
+  statistical outlier against its own trailing two-hour baseline -- a
+  relative anomaly signal, not a fixed absolute threshold, so it adapts
+  to hosts that are naturally busier or quieter than average.
+author: detection-engineering-platform
+tags: [execution]
+group_by: [host]
+condition:
+  event_type: process_start
+window_seconds: 300
+baseline_window_seconds: 7200
+z_score_threshold: 3.0
+mitre:
+  - {technique_id: T1059, technique_name: Command and Scripting Interpreter, tactic: Execution, confidence: low}
+false_positives:
+  - A legitimate batch job, build, or software update that runs many short-lived processes in a burst

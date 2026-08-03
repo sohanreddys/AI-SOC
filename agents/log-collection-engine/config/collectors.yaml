@@ -1,0 +1,77 @@
+# AI-SOC Log Collection Engine — default configuration
+#
+# `enabled: false` is the default for anything that needs elevated
+# privileges or an external binary this box might not have yet
+# (packet_capture needs tshark + BPF access; crash_report's system-wide path
+# needs root). Flip them on once the prerequisite is actually installed —
+# see README.md's per-collector "Requires" section before enabling.
+
+host_id: auto        # "auto" resolves to socket.gethostname() at startup
+log_level: INFO
+
+sink:
+  output_dir: "../../logs/raw"     # relative to this engine's working directory
+  base_filename: events
+  max_bytes: 52428800              # 50 MB — rotate on size
+  rotate_interval_seconds: 86400   # 24h — rotate on time, whichever comes first
+  backup_count: 14                 # keep 2 weeks of compressed history
+  max_queue_size: 10000
+  console_mirror: false            # set true for local debugging only
+
+collectors:
+  unified_log:
+    enabled: true
+    options:
+      predicate: >-
+        subsystem != "com.apple.WindowServer"
+        AND subsystem != "com.apple.bluetooth"
+        AND subsystem != "com.apple.duetexpertd"
+
+  auth_log:
+    enabled: true
+    options: {}
+
+  process_monitor:
+    enabled: true
+    options:
+      poll_interval_seconds: 2.0
+
+  network_monitor:
+    enabled: true
+    options:
+      poll_interval_seconds: 2.0
+
+  file_monitor:
+    enabled: true
+    options:
+      watch_paths:
+        - "~/Library/LaunchAgents"
+        - "~/Downloads"
+        - "/etc/hosts"
+
+  crash_report:
+    enabled: true
+    options:
+      watch_paths:
+        - "~/Library/Logs/DiagnosticReports"
+      settle_seconds: 1.5
+
+  # Needs tshark installed + ChmodBPF (or root). See README.md.
+  packet_capture:
+    enabled: false
+    options:
+      interface: en0
+      bpf_filter: ""
+
+  # Needs a Zeek instance already running and writing JSON logs
+  # (LogAscii::use_json = T; in local.zeek) to the configured log_dir.
+  zeek:
+    enabled: false
+    options:
+      log_dir: /opt/zeek/logs/current
+      watch_files:
+        - conn.log
+        - dns.log
+        - http.log
+        - ssl.log
+      poll_interval_seconds: 0.5

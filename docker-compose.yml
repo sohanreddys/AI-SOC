@@ -1,0 +1,787 @@
+# AI-SOC — full stack.
+#
+# `docker compose up` starts the core pipeline: nginx, the dashboard, the
+# dashboard API, redis, elasticsearch, and every backend engine. Two
+# optional profiles add the rest of what was asked for without forcing
+# every environment to pay for infrastructure it isn't using:
+#
+#   docker compose --profile monitoring up   # + prometheus, grafana, node-exporter, cadvisor, redis-exporter
+#   docker compose --profile siem up         # + wazuh manager/indexer, zeek
+#   docker compose --profile agent up        # + log-collection-engine in host-agent mode (Linux only)
+#   docker compose --profile streaming up    # + Kafka event-streaming pipeline (services/kafka-streaming-layer),
+#                                             #   alongside the default file-watch pipeline -- see that profile's
+#                                             #   own comment below on why this is additive, not a replacement, yet
+#
+# Combine as needed: `docker compose --profile monitoring --profile siem up`.
+#
+# See DEPLOYMENT.md for the full production guide (TLS, secrets, scaling,
+# backups, the Wazuh cert bootstrap step, and why log-collection-engine's
+# `agent` profile needs host networking to be useful at all).
+
+name: aisoc
+
+# Every service below sets deploy.resources.limits -- Compose (not just
+# Swarm) has honored this for plain `docker compose up` since Compose V2,
+# translating it to the container's cgroup limits the same way `--memory`/
+# `--cpus` would. Before this, nothing in this file bounded any
+# container's resource use at all: a memory leak, a flood of malformed
+# events, or a single compromised/buggy container could OOM the whole
+# host and take down every co-located service -- including the dashboard
+# an operator would need to diagnose the incident. Limits below are sized
+# from each service's own documented workload (see each Dockerfile's
+# comments), not measured production profiling -- treat them as a
+# starting point to tune against real load, not a guarantee. See
+# docs/ENTERPRISE_SECURITY_REVIEW.md §1 and §3.
+x-python-service-defaults: &python_service_defaults
+  restart: unless-stopped
+  networks: [aisoc_net]
+  volumes:
+    - aisoc_logs:/data/logs
+  deploy:
+    resources:
+      limits:
+        cpus: "0.5"
+        memory: 256M
+      reservations:
+        memory: 128M
+
+services:
+  # ---------------------------------------------------------------------
+  # Edge
+  # ---------------------------------------------------------------------
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${AISOC_HTTP_PORT:-80}:80"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [aisoc_net]
+    depends_on:
+      soc-dashboard:
+        condition: service_healthy
+      soc-dashboard-api:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128M }
+        reservations: { memory: 32M }
+
+  soc-dashboard:
+    build:
+      context: ./services/soc-dashboard
+      args:
+        # Vite bakes this into the static bundle at build time -- must
+        # match soc-dashboard-api's AISOC_API_TOKEN below, or the deployed
+        # dashboard will get 401s from every endpoint. See that
+        # Dockerfile's ARG comment for why this can't just be a normal
+        # runtime environment: value the way every other secret here is.
+        VITE_API_TOKEN: ${AISOC_API_TOKEN:-}
+    restart: unless-stopped
+    networks: [aisoc_net]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+        reservations: { memory: 16M }
+
+  soc-dashboard-api:
+    build: ./services/soc-dashboard-api
+    restart: unless-stopped
+    networks: [aisoc_net]
+    volumes:
+      - aisoc_logs:/data/logs:ro   # read-only: this API only ever reads the pipeline's output
+      - aisoc_model_monitor:/data/model_monitor:ro   # read-only view onto model-monitor's SQLite stores
+      - aisoc_ueba_engine:/data/ueba_engine:ro   # read-only view onto ueba-engine's SQLite store
+    environment:
+      AISOC_REDIS_URL: ${AISOC_REDIS_URL:-redis://redis:6379/0}
+      AISOC_CORS_ORIGINS: ${AISOC_CORS_ORIGINS:-}
+      # explainable-ai's own default port -- see that service's Dockerfile
+      # and docs/EXPLAINABLE_AI_ARCHITECTURE.md §2. Proxied on demand via
+      # app/routers/explain.py; not in this service's depends_on because
+      # a request for an explanation before explainable-ai is ready
+      # degrades to a 503 from that one route, not a startup failure here.
+      AISOC_EXPLAINABLE_AI_URL: ${AISOC_EXPLAINABLE_AI_URL:-http://explainable-ai:8002}
+      # Shared-secret bearer token gating every route except /healthz and
+      # /api/ping -- see app/auth.py. Left unset, the API logs a startup
+      # warning and runs with no authentication (fine for local demo use,
+      # not for anything beyond it) -- see docs/ENTERPRISE_SECURITY_REVIEW.md §2.2.
+      AISOC_API_TOKEN: ${AISOC_API_TOKEN:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # /healthz, not /api/system/health -- the latter is now authenticated
+      # (it returns real per-engine status detail) and a Docker healthcheck
+      # has no way to supply AISOC_API_TOKEN; /healthz reports only
+      # "process is up," which needs no auth to be safe to expose.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    # Scale with: docker compose up --scale soc-dashboard-api=3
+    # nginx re-resolves the service name per-request (see nginx.conf's
+    # `resolver` block) and app/live_notifier.py fans live-alert pushes
+    # out to every replica via redis, so this is safe to scale without
+    # touching either config.
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+        reservations: { memory: 128M }
+
+  # ---------------------------------------------------------------------
+  # Data stores
+  # ---------------------------------------------------------------------
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks: [aisoc_net]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    restart: unless-stopped
+    networks: [aisoc_net]
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"   # single-node, internal-network-only dev/small-deployment default -- see DEPLOYMENT.md to turn security back on for a multi-node or internet-adjacent cluster
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        # Container limit is deliberately well above the 512M JVM heap
+        # (ES_JAVA_OPTS above) -- Elasticsearch needs real headroom beyond
+        # the heap for OS file-system cache and off-heap structures; capping
+        # the container at the heap size would starve it immediately.
+        limits: { cpus: "2.0", memory: 1.5G }
+        reservations: { memory: 768M }
+    # Available for services/storage-layer's Elasticsearch-backed
+    # raw_logs/parsed_logs repositories (see that service's README) --
+    # none of the engines below call storage-layer yet (they write JSONL
+    # directly, same as every phase before it), so this is provisioned
+    # and ready, not actively consumed today. Wiring a specific engine to
+    # use storage-layer instead of raw JSONL is real follow-up work, not
+    # something this pass silently pretends is already done.
+
+  # ---------------------------------------------------------------------
+  # Pipeline engines — all read/write the shared aisoc_logs volume,
+  # exactly like they read/write the shared logs/ directory outside Docker
+  # ---------------------------------------------------------------------
+
+  log-normalization-engine:
+    <<: *python_service_defaults
+    build: ./services/log-normalization-engine
+
+  threat-detection-engine:
+    <<: *python_service_defaults
+    build: ./services/threat-detection-engine
+    depends_on: [log-normalization-engine]
+
+  ai-engine:
+    <<: *python_service_defaults
+    build: ./services/ai-engine
+    volumes:
+      - aisoc_logs:/data/logs
+      - aisoc_models:/data/models
+    depends_on: [threat-detection-engine]
+    # First run needs trained models in the aisoc_models volume -- there's
+    # no training data available at image-build time. See DEPLOYMENT.md's
+    # "training the AI engine's models" section for the one-off:
+    #   docker compose run --rm ai-engine python main.py train --events /data/logs/normalized/normalized_events.jsonl --detections /data/logs/detections/detections.jsonl --models-dir /data/models
+    deploy:
+      resources:
+        # Overrides the 256M default -- this is the heaviest image in the
+        # project (bundles scikit-learn/xgboost/sentence-transformers,
+        # which pulls in torch; see this service's Dockerfile).
+        limits: { cpus: "2.0", memory: 2G }
+        reservations: { memory: 512M }
+
+  model-monitor:
+    <<: *python_service_defaults
+    build: ./services/model-monitor
+    volumes:
+      - aisoc_model_monitor:/data/model_monitor
+    # `serve` (this image's default CMD) loops over every registered
+    # model's PRODUCTION version computing precision/recall/F1/ROC-AUC/
+    # FPR/FNR, running all three drift detectors, and evaluating
+    # retraining triggers -- starts up cleanly with zero models
+    # registered (the common case until `ai-engine` starts registering
+    # trained versions here -- see README.md's "Wiring into ai-engine").
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 512M }
+        reservations: { memory: 128M }
+
+  ueba-engine:
+    <<: *python_service_defaults
+    build: ./services/ueba-engine
+    volumes:
+      - aisoc_logs:/data/logs
+      - aisoc_ueba_engine:/data/ueba_engine
+    depends_on: [log-normalization-engine]
+    # `run` (this image's default CMD) tails normalized_events.jsonl and
+    # continuously scores all six entity types -- starts up cleanly with
+    # no Isolation Forest models trained yet (z-score-only detection
+    # until then; see the Dockerfile's own CMD comment and this
+    # service's README for the one-off training invocation, same
+    # deferred-training pattern ai-engine's own compose entry documents).
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 512M }
+        reservations: { memory: 128M }
+
+  soar-engine:
+    <<: *python_service_defaults
+    build: ./services/soar-engine
+    ports:
+      - "${AISOC_SOAR_ENGINE_PORT:-8010}:8010"
+    volumes:
+      - aisoc_logs:/data/logs
+      - aisoc_soar_engine:/data/soar_engine
+    environment:
+      AISOC_SOAR_SLACK_WEBHOOK_URL: ${AISOC_SOAR_SLACK_WEBHOOK_URL:-}
+      AISOC_SOAR_TEAMS_WEBHOOK_URL: ${AISOC_SOAR_TEAMS_WEBHOOK_URL:-}
+      AISOC_SOAR_JIRA_BASE_URL: ${AISOC_SOAR_JIRA_BASE_URL:-}
+      AISOC_SOAR_JIRA_EMAIL: ${AISOC_SOAR_JIRA_EMAIL:-}
+      AISOC_SOAR_JIRA_API_TOKEN: ${AISOC_SOAR_JIRA_API_TOKEN:-}
+      AISOC_SOAR_JIRA_PROJECT_KEY: ${AISOC_SOAR_JIRA_PROJECT_KEY:-}
+      AISOC_SOAR_SERVICENOW_INSTANCE_URL: ${AISOC_SOAR_SERVICENOW_INSTANCE_URL:-}
+      AISOC_SOAR_SERVICENOW_USERNAME: ${AISOC_SOAR_SERVICENOW_USERNAME:-}
+      AISOC_SOAR_SERVICENOW_PASSWORD: ${AISOC_SOAR_SERVICENOW_PASSWORD:-}
+    depends_on: [threat-detection-engine]
+    # The three `pf`/`dscl`-backed actions (isolate_endpoint, block_ip,
+    # disable_account) need real root to mutate firewall/account state --
+    # this container deliberately does NOT run privileged or add
+    # NET_ADMIN, matching this service's own honest-degradation design
+    # (see soar_engine/actions/_privileged.py): those actions report a
+    # clear "insufficient privileges" result rather than acting, the same
+    # way they do in local dev without sudo. Grant the container real
+    # privilege (`privileged: true` or `cap_add: [NET_ADMIN]`) only in a
+    # deployment that has deliberately decided to let this engine mutate
+    # the host's real network/account state -- not as this file's default.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+
+  llm-security-analyst:
+    <<: *python_service_defaults
+    build: ./services/llm-security-analyst
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      AISOC_LLM_PROVIDER: ${AISOC_LLM_PROVIDER:-chain}
+      ANALYSIS_INTERVAL_SECONDS: ${ANALYSIS_INTERVAL_SECONDS:-300}
+    depends_on: [threat-detection-engine]
+    deploy:
+      resources:
+        # Overrides the 256M default -- LLM calls themselves are remote,
+        # but aggregating/digesting potentially thousands of events per
+        # analysis run (see aggregation.py) needs more headroom than the
+        # other lightweight engines.
+        limits: { cpus: "1.0", memory: 512M }
+        reservations: { memory: 128M }
+
+  event-pipeline:
+    <<: *python_service_defaults
+    build: ./services/event-pipeline
+    depends_on: [threat-detection-engine]
+
+  alert-engine:
+    <<: *python_service_defaults
+    build: ./services/alert-engine
+    environment:
+      AISOC_SMTP_HOST: ${AISOC_SMTP_HOST:-}
+      AISOC_SMTP_PORT: ${AISOC_SMTP_PORT:-587}
+      AISOC_SMTP_USERNAME: ${AISOC_SMTP_USERNAME:-}
+      AISOC_SMTP_PASSWORD: ${AISOC_SMTP_PASSWORD:-}
+      AISOC_ALERT_EMAIL_FROM: ${AISOC_ALERT_EMAIL_FROM:-}
+      AISOC_ALERT_EMAIL_TO: ${AISOC_ALERT_EMAIL_TO:-}
+      AISOC_SLACK_WEBHOOK_URL: ${AISOC_SLACK_WEBHOOK_URL:-}
+      AISOC_DISCORD_WEBHOOK_URL: ${AISOC_DISCORD_WEBHOOK_URL:-}
+      AISOC_ALERT_WEBHOOK_URL: ${AISOC_ALERT_WEBHOOK_URL:-}
+      AISOC_ALERT_WEBHOOK_SECRET: ${AISOC_ALERT_WEBHOOK_SECRET:-}
+      AISOC_SMS_PROVIDER: ${AISOC_SMS_PROVIDER:-console}
+      AISOC_SMS_TO: ${AISOC_SMS_TO:-}
+      AISOC_TWILIO_ACCOUNT_SID: ${AISOC_TWILIO_ACCOUNT_SID:-}
+      AISOC_TWILIO_AUTH_TOKEN: ${AISOC_TWILIO_AUTH_TOKEN:-}
+      AISOC_TWILIO_FROM_NUMBER: ${AISOC_TWILIO_FROM_NUMBER:-}
+    depends_on: [threat-detection-engine]
+    # Desktop notifications are a no-op in a Linux container (no macOS
+    # Notification Center) -- see alert-engine/README.md; every other
+    # channel works normally once its credentials above are set.
+
+  threat-intel-engine:
+    <<: *python_service_defaults
+    build: ./services/threat-intel-engine
+    environment:
+      AISOC_ABUSEIPDB_API_KEY: ${AISOC_ABUSEIPDB_API_KEY:-}
+      AISOC_VIRUSTOTAL_API_KEY: ${AISOC_VIRUSTOTAL_API_KEY:-}
+      AISOC_OTX_API_KEY: ${AISOC_OTX_API_KEY:-}
+      AISOC_URLHAUS_AUTH_KEY: ${AISOC_URLHAUS_AUTH_KEY:-}
+    depends_on: [threat-detection-engine]
+
+  feature-store:
+    <<: *python_service_defaults
+    build: ./services/feature-store
+    environment:
+      AISOC_REDIS_HOST: redis
+      AISOC_FEATURE_STORE_REDIS_DB: "1"    # separate logical DB from soc-dashboard-api's pub/sub usage (db 0)
+      AISOC_FEATURE_STORE_SQLITE_PATH: /data/feature_store/features.db
+    volumes:
+      - aisoc_logs:/data/logs:ro    # read-only -- this service only tails collector output, never writes to it
+      - aisoc_feature_store:/data/feature_store
+    depends_on:
+      redis: { condition: service_healthy }
+    # Default CMD tails raw/events.jsonl (log-collection-engine's default
+    # sink filename) -- harmless if that file doesn't exist yet
+    # (FileTailer polls until it appears, see feature_store/_file_tail.py),
+    # so this starts cleanly whether or not the `agent` profile or a
+    # native macOS collector is producing it yet. Point AISOC_FEATURE_
+    # STORE_SQLITE_PATH / override `command:` to tail `raw/etf_events.jsonl`
+    # instead for a host running endpoint-telemetry-framework -- see
+    # services/feature-store/README.md.
+
+  explainable-ai:
+    <<: *python_service_defaults
+    build:
+      context: .
+      dockerfile: services/explainable-ai/Dockerfile
+    environment:
+      AISOC_FEATURE_STORE_SQLITE_PATH: /data/feature_store/features.db
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - aisoc_logs:/data/logs:ro                 # reads detections/normalized-events, never writes
+      - aisoc_models:/data/models:ro              # ai-engine's trained .joblib artifacts
+      # NOT :ro -- this service's own code never writes here (see
+      # historical_comparison.py, only get_range()/get_as_of() are ever
+      # called), but it reuses feature-store's own OfflineFeatureStore
+      # class directly (the documented cross-service exception, see that
+      # module's docstring), whose constructor sets `PRAGMA journal_mode=
+      # WAL` unconditionally -- WAL mode needs to create/append -wal/-shm
+      # sidecar files even for pure SELECTs, which a read-only mount
+      # blocks at the filesystem level regardless of what SQL runs.
+      - aisoc_feature_store:/data/feature_store
+    depends_on: [threat-detection-engine]
+    # Real-time compute (SHAP + an optional LLM call) on demand, not a
+    # background loop -- see docs/EXPLAINABLE_AI_ARCHITECTURE.md §2 --
+    # so this is reached over HTTP by soc-dashboard-api's proxy router
+    # (app/routers/explain.py), not read off a shared volume the way
+    # model-monitor's SQLite store is.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        # SHAP's TreeExplainer plus scikit-learn/xgboost -- heavier than
+        # the 256M default, lighter than ai-engine (no sentence-
+        # transformers/torch; see model_loader.py's own docstring on why).
+        limits: { cpus: "1.0", memory: 512M }
+        reservations: { memory: 128M }
+
+  # ---------------------------------------------------------------------
+  # Host agent — `agent` profile, off by default (see profile note above)
+  # ---------------------------------------------------------------------
+
+  log-collection-engine:
+    build: ./agents/log-collection-engine
+    profiles: [agent]
+    restart: unless-stopped
+    network_mode: host    # Linux only -- see agents/log-collection-engine/Dockerfile's header
+    pid: host             # without this, process_monitor/network_monitor only see this container's own namespace
+    volumes:
+      - aisoc_logs:/data/logs
+      - aisoc_zeek_logs:/data/zeek-logs:ro
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+        reservations: { memory: 128M }
+
+  # ---------------------------------------------------------------------
+  # Event streaming — `streaming` profile
+  #
+  # `docker compose --profile streaming up` brings up the enterprise
+  # Kafka pipeline (services/kafka-streaming-layer) *alongside* the
+  # default file-watch pipeline above, not instead of it. This is a
+  # deliberate migration posture, not an oversight: cutting the default
+  # profile over to Kafka in place would mean both the file-watch engines
+  # and the new Kafka consumers processing the same raw events at once
+  # (double detections, double alerts) the moment both are enabled, and
+  # there's no version control in this environment to fall back on if a
+  # same-turn cutover went wrong. Run `streaming` side by side with the
+  # default engines, confirm `aisoc.ai.findings`/`aisoc.alerts.events`
+  # match what `logs/detections/` and `logs/alerts/` already produce for
+  # the same input, then retire `log-normalization-engine`/
+  # `threat-detection-engine` from the default profile in a follow-up
+  # change once that parity is actually verified -- not before.
+  # See services/kafka-streaming-layer/README.md for topic design,
+  # producer/consumer semantics, and what's fully wired vs. a documented
+  # seam (ai/alert stages -- see that README's honest-scope section).
+  # ---------------------------------------------------------------------
+
+  kafka:
+    image: apache/kafka:3.8.0
+    profiles: [streaming]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    environment:
+      # Single-node KRaft (no ZooKeeper) -- the image's own documented
+      # minimal single-broker config. Real multi-broker production
+      # topology (3+ brokers, RF=3, a real controller quorum) is a
+      # deployment-time change to these env vars, not a code change --
+      # see topics.py's replication_factor_override for the matching
+      # client-side knob.
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:${AISOC_KAFKA_HOST_PORT:-9094}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      CLUSTER_ID: "aisoc-kafka-dev-cluster"
+    ports:
+      # Host access only for local development/debugging (kafka-ui,
+      # ad-hoc `kcat`) -- every in-cluster service below reaches the
+      # broker at kafka:9092 over aisoc_net, never through this port.
+      - "${AISOC_KAFKA_HOST_PORT:-9094}:9094"
+    volumes:
+      - aisoc_kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: "1.5", memory: 1.5G }
+        reservations: { memory: 512M }
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    profiles: [monitoring, streaming]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    ports:
+      - "${AISOC_KAFKA_UI_PORT:-9095}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: aisoc
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    depends_on:
+      kafka: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 512M }
+        reservations: { memory: 128M }
+
+  kafka-topics-init:
+    build:
+      context: .
+      dockerfile: services/kafka-streaming-layer/Dockerfile
+    profiles: [streaming]
+    command: ["bootstrap"]
+    restart: "no"    # one-shot job -- idempotent, safe to re-run on every `up`
+    networks: [aisoc_net]
+    depends_on:
+      kafka: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+
+  kafka-collector-bridge:
+    build:
+      context: .
+      dockerfile: services/kafka-streaming-layer/Dockerfile
+    profiles: [streaming]
+    command: ["bridge"]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    volumes:
+      - aisoc_logs:/data/logs:ro    # read-only -- this service only tails, never writes, the collectors' own output
+    depends_on:
+      kafka-topics-init: { condition: service_completed_successfully }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+
+  kafka-normalizer:
+    build:
+      context: .
+      dockerfile: services/kafka-streaming-layer/Dockerfile
+    profiles: [streaming]
+    command: ["normalizer"]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    depends_on:
+      kafka-topics-init: { condition: service_completed_successfully }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+
+  kafka-detector:
+    build:
+      context: .
+      dockerfile: services/kafka-streaming-layer/Dockerfile
+    profiles: [streaming]
+    command: ["detector"]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    depends_on:
+      kafka-topics-init: { condition: service_completed_successfully }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+
+  kafka-ai-stage:
+    build:
+      context: .
+      dockerfile: services/kafka-streaming-layer/Dockerfile
+    profiles: [streaming]
+    command: ["ai"]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    depends_on:
+      kafka-topics-init: { condition: service_completed_successfully }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+    # No AI_ENGINE_HOOK wired yet -- passes findings through unscored.
+    # See services/kafka-streaming-layer/streaming_sdk/adapters/ai_stage.py.
+
+  kafka-alert-stage:
+    build:
+      context: .
+      dockerfile: services/kafka-streaming-layer/Dockerfile
+    profiles: [streaming]
+    command: ["alert"]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    depends_on:
+      kafka-topics-init: { condition: service_completed_successfully }
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+    # No ALERT_ENGINE_HOOK wired yet -- logs findings instead of
+    # delivering them. See streaming_sdk/adapters/alert_stage.py.
+
+  # ---------------------------------------------------------------------
+  # SIEM integration — `siem` profile
+  # ---------------------------------------------------------------------
+
+  zeek:
+    build: ./docker/zeek
+    profiles: [siem]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    volumes:
+      - aisoc_zeek_logs:/data/zeek-logs
+      - aisoc_zeek_pcaps:/data/pcaps
+    # Live capture instead of offline pcap replay (Linux only):
+    #   network_mode: host
+    #   cap_add: [NET_ADMIN, NET_RAW]
+    #   command: ["zeek", "-i", "eth0", "local"]
+    # See docker/zeek/Dockerfile's header for the full explanation.
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1G }
+        reservations: { memory: 256M }
+
+  wazuh.indexer:
+    image: wazuh/wazuh-indexer:4.9.0
+    profiles: [siem]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    environment:
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      bootstrap.memory_lock: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "false"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    volumes:
+      - wazuh_indexer_data:/var/lib/wazuh-indexer
+    # Wazuh's indexer (an OpenSearch fork Wazuh bundles and configures
+    # itself) is deliberately separate from the standalone `elasticsearch`
+    # service above -- two different data stores that happen to share
+    # lineage, not the same thing twice. Requires TLS certificates
+    # generated by Wazuh's own cert tool before its first start in a real
+    # deployment -- see DEPLOYMENT.md's Wazuh section; this compose
+    # definition is correct config, not a working turnkey cluster, until
+    # that one-time step is run.
+    deploy:
+      resources:
+        # Same headroom-above-heap reasoning as the standalone
+        # elasticsearch service above -- OPENSEARCH_JAVA_OPTS sets a 512M
+        # heap.
+        limits: { cpus: "2.0", memory: 1.5G }
+        reservations: { memory: 768M }
+
+  wazuh.manager:
+    image: wazuh/wazuh-manager:4.9.0
+    profiles: [siem]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    depends_on: [wazuh.indexer]
+    ports:
+      - "1514:1514/udp"   # agent event traffic
+      - "1515:1515"       # agent enrollment
+    volumes:
+      - wazuh_manager_data:/var/ossec/data
+    # Endpoint agents (including a macOS Wazuh agent, which has real
+    # coverage the custom collection engine's Unified-Logging-only design
+    # doesn't) enroll against this manager. Wazuh's own alerts are a
+    # second, independent detection surface alongside
+    # threat-detection-engine's rules -- forwarding them into this
+    # project's own pipeline (rather than operating side-by-side) is a
+    # real integration task noted in DEPLOYMENT.md, not implemented here.
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1G }
+        reservations: { memory: 256M }
+
+  # ---------------------------------------------------------------------
+  # Monitoring — `monitoring` profile
+  # ---------------------------------------------------------------------
+
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    volumes:
+      - ./docker/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+        reservations: { memory: 128M }
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    ports:
+      - "${AISOC_GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./docker/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    depends_on: [prometheus]
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+        reservations: { memory: 64M }
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--path.rootfs=/rootfs"
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+        reservations: { memory: 16M }
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128M }
+        reservations: { memory: 32M }
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [aisoc_net]
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on: [redis]
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+        reservations: { memory: 16M }
+
+networks:
+  aisoc_net:
+    driver: bridge
+
+volumes:
+  aisoc_logs:
+  aisoc_models:
+  aisoc_zeek_logs:
+  aisoc_zeek_pcaps:
+  aisoc_kafka_data:
+  aisoc_feature_store:
+  aisoc_model_monitor:
+  aisoc_ueba_engine:
+  aisoc_soar_engine:
+  redis_data:
+  es_data:
+  wazuh_indexer_data:
+  wazuh_manager_data:
+  prometheus_data:
+  grafana_data:

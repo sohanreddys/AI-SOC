@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd, not cron and not a plain `nohup ... &`, is the correct mechanism
+  for "background services" on macOS specifically because of KeepAlive and
+  RunAtLoad below: launchd will restart this process if it dies (crash,
+  panic, OOM-kill) and start it automatically on login/boot, without a user
+  having to remember to relaunch it. cron has no restart-on-crash concept at
+  all, and a backgrounded shell process dies the moment the parent shell or
+  session exits. Placeholders (__PYTHON_BIN__, __WORKDIR__) are filled in by
+  scripts/install_service.sh — this file is a template, not run as-is.
+
+  This is a LaunchAgent (runs as the logged-in user, ~/Library/LaunchAgents)
+  by design: it only needs the privileges the six default-enabled collectors
+  need. packet_capture and system-wide crash_report both need root — running
+  *everything* as root just to enable those two would over-privilege the six
+  collectors that don't need it. If those two are enabled, install this same
+  plist as a LaunchDaemon in /Library/LaunchDaemons instead (see README.md).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.aisoc.logcollector</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON_BIN__</string>
+        <string>-m</string>
+        <string>engine.main</string>
+        <string>--config</string>
+        <string>__WORKDIR__/config/collectors.yaml</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__WORKDIR__</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>__WORKDIR__/../../logs/logcollector.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__WORKDIR__/../../logs/logcollector.stderr.log</string>
+</dict>
+</plist>

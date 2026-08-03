@@ -1,0 +1,31 @@
+# A port-scanning source with a meaningfully elevated risk score is a
+# real reconnaissance signal, but far less certain than an active
+# reverse shell -- block_ip stays approval-gated, and a Teams
+# notification (rather than Slack) demonstrates the second real
+# notification channel in a realistic mixed-tooling SOC.
+playbook_id: block-scanner-ip
+
+name: Block high-risk port-scanning source
+description: >
+  Blocks the source of a high-risk-score port scan via a pf table entry
+  and notifies the SOC's Teams channel.
+trigger_match: all
+conditions:
+  - field: category
+    operator: "=="
+    value: port_scanning
+  - field: risk_score
+    operator: ">="
+    value: 70
+steps:
+  - step_id: block
+    action: block_ip
+    params:
+      ip: "{{detection.host}}"
+    requires_approval: true
+    description: Add the scanning source to this service's pf blocklist table
+  - step_id: notify
+    action: notify_teams
+    params:
+      message: "Blocked port-scanning source {{detection.host}} (risk_score {{detection.risk_score}})"
+    requires_approval: false

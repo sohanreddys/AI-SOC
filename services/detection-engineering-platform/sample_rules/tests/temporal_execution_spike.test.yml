@@ -1,0 +1,168 @@
+rule_id: TEMPORAL-EXEC-SPIKE-001
+cases:
+- name: steady baseline then a real spike fires
+  events:
+  - &id001
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:00:00Z'
+  - &id002
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:01:00Z'
+  - &id003
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:02:00Z'
+  - &id004
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:03:00Z'
+  - &id005
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:04:00Z'
+  - &id006
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:05:00Z'
+  - &id007
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:06:00Z'
+  - &id008
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:07:00Z'
+  - &id009
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:08:00Z'
+  - &id010
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:09:00Z'
+  - &id011
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:10:00Z'
+  - &id012
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:11:00Z'
+  - &id013
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:12:00Z'
+  - &id014
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:13:00Z'
+  - &id015
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:14:00Z'
+  - &id016
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:15:00Z'
+  - &id017
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:16:00Z'
+  - &id018
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:17:00Z'
+  - &id019
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:18:00Z'
+  - &id020
+    event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:19:00Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:00Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:01Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:02Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:03Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:04Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:05Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:06Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:07Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:08Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:09Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:10Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:11Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:12Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:13Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:14Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:15Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:16Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:17Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:18Z'
+  - event_type: process_start
+    host: h1
+    timestamp: '2026-08-01T00:20:19Z'
+  expect: match
+- name: steady baseline alone never fires
+  events:
+  - *id001
+  - *id002
+  - *id003
+  - *id004
+  - *id005
+  - *id006
+  - *id007
+  - *id008
+  - *id009
+  - *id010
+  - *id011
+  - *id012
+  - *id013
+  - *id014
+  - *id015
+  - *id016
+  - *id017
+  - *id018
+  - *id019
+  - *id020
+  expect: no_match

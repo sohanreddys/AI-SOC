@@ -1,0 +1,31 @@
+rule_id: BEHAVIORAL-PERSIST-BEACON-001
+cases:
+  - name: persistence write plus five connections fires
+    events:
+      - {event_type: file_created, host: h1, description: "wrote to LaunchAgents", timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:10Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:20Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:30Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:40Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:50Z"}
+    expect: match
+  - name: persistence write alone (no beaconing) does not fire
+    events:
+      - {event_type: file_created, host: h1, description: "wrote to LaunchAgents", timestamp: "2026-08-01T03:00:00Z"}
+    expect: no_match
+  - name: five connections alone (no persistence) does not fire
+    events:
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:10Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:20Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:30Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:40Z"}
+    expect: no_match
+  - name: persistence write plus only four connections does not fire
+    events:
+      - {event_type: file_created, host: h1, description: "wrote to LaunchAgents", timestamp: "2026-08-01T03:00:00Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:10Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:20Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:30Z"}
+      - {event_type: connection_open, host: h1, timestamp: "2026-08-01T03:00:40Z"}
+    expect: no_match

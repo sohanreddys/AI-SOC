@@ -1,0 +1,35 @@
+# kill_process is this platform's one genuinely irreversible action --
+# see soar_engine/models.py's Reversibility docstring -- so it is
+# always approval-gated regardless of severity. A Jira ticket is opened
+# alongside it so there's a durable record even though the action
+# itself can't be undone if it turns out to be the wrong call.
+playbook_id: privilege-escalation-response
+name: Privilege escalation response
+description: >
+  Kills the offending process on a confirmed privilege-escalation
+  detection and opens a Jira ticket to track the incident.
+trigger_match: all
+conditions:
+  - field: category
+    operator: "=="
+    value: privilege_escalation
+steps:
+  - step_id: kill
+    action: kill_process
+    params:
+      pid: "{{detection.process}}"
+      process_name: "{{detection.process}}"
+    requires_approval: true
+    description: Send SIGKILL to the escalated process -- irreversible, always approval-gated
+  - step_id: ticket
+    action: open_jira_ticket
+    params:
+      summary: "Privilege escalation on {{detection.host}}"
+      description: "Detection {{detection.detection_id}}: {{detection.title}}"
+      issue_type: Bug
+    requires_approval: false
+  - step_id: notify
+    action: notify_slack
+    params:
+      message: "Privilege escalation response executed for {{detection.host}}"
+    requires_approval: false

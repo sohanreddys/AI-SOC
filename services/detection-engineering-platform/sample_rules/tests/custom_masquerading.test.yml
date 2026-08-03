@@ -1,0 +1,14 @@
+rule_id: CUSTOM-MASQUERADE-001
+cases:
+  - name: fake launchd in a hidden directory fires
+    events:
+      - {event_type: process_start, host: h1, process: {name: launchd, exe: /tmp/.hidden/launchd}}
+    expect: match
+  - name: real launchd from a normal system path does not fire
+    events:
+      - {event_type: process_start, host: h1, process: {name: launchd, exe: /sbin/launchd}}
+    expect: no_match
+  - name: unrelated process name in a hidden directory does not fire
+    events:
+      - {event_type: process_start, host: h1, process: {name: my_custom_tool, exe: /tmp/.hidden/my_custom_tool}}
+    expect: no_match

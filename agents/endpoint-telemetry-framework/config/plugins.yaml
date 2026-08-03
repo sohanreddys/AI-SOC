@@ -1,0 +1,112 @@
+# AI-SOC Endpoint Telemetry Framework — default configuration
+#
+# Same shape/conventions as log-collection-engine/config/collectors.yaml
+# on purpose (see FOLDER_STRUCTURE.md) -- an operator already familiar
+# with one reads the other for free.
+#
+# `enabled: false` is the default for anything that needs elevated
+# privilege or an external component this box might not have yet
+# (launch_daemon needs root to see /Library/LaunchDaemons reliably;
+# wazuh_bridge needs the Wazuh agent actually installed and enrolled —
+# see ARCHITECTURE.md §5). Flip them on once the prerequisite is met.
+
+host_id: auto        # "auto" resolves to socket.gethostname() at startup
+log_level: INFO
+
+sink:
+  output_dir: "../../logs/raw"     # same raw/ directory log-collection-engine writes to
+  base_filename: etf_events
+  max_bytes: 52428800              # 50 MB — rotate on size
+  rotate_interval_seconds: 86400   # 24h — rotate on time, whichever comes first
+  backup_count: 14                 # keep 2 weeks of compressed history
+  max_queue_size: 10000
+  console_mirror: false            # set true for local debugging only
+
+dedup:
+  enabled: true
+  window_seconds: 5.0
+  max_tracked: 50000
+
+correlation:
+  persistence_detector:
+    enabled: true
+    window_seconds: 30.0
+    max_tracked: 5000
+
+esf:
+  prefer_real: true    # try RealESFBackend first; falls back to PolyfillESFBackend
+                        # automatically (and loudly) when no signed helper/entitlement
+                        # is present -- see ARCHITECTURE.md §4.
+
+plugins:
+  # --- wrapped: existing, already-proven collectors behind CollectorPlugin ---
+  process_exec:
+    enabled: true
+    options:
+      poll_interval_seconds: 2.0
+      enrich_code_signature: true
+      enrich_ancestry: false   # opt-in: extra syscalls per exec
+
+  file_activity:
+    enabled: true
+    options:
+      watch_paths:
+        - "~/Library/LaunchAgents"
+        - "~/Downloads"
+        - "/etc/hosts"
+        - "/etc/sudoers"
+        - "/etc/pam.d"
+
+  network_conn:
+    enabled: true
+    options:
+      poll_interval_seconds: 2.0
+
+  unified_log:
+    enabled: true
+    options:
+      predicate: >-
+        subsystem != "com.apple.WindowServer"
+        AND subsystem != "com.apple.bluetooth"
+        AND subsystem != "com.apple.duetexpertd"
+
+  auth_log:
+    enabled: true
+    options: {}
+
+  # --- new: telemetry sources this framework adds ---
+  login_session:
+    enabled: true
+    options: {}
+
+  app_launch:
+    enabled: true
+    options: {}
+
+  launch_agent:
+    enabled: true
+    options: {}
+
+  # Root-owned directory -- reads reliably only when the ETF process
+  # itself runs with elevated privilege (see scripts/install_service.sh).
+  launch_daemon:
+    enabled: false
+    options: {}
+
+  scheduled_task:
+    enabled: true
+    options:
+      poll_interval_seconds: 30.0
+
+  usb_device:
+    enabled: true
+    options:
+      poll_interval_seconds: 3.0
+
+  # Needs a real Wazuh agent installed and enrolled against wazuh.manager
+  # first -- see ARCHITECTURE.md §5 and docker-compose.yml's `siem` profile.
+  wazuh_bridge:
+    enabled: false
+    options:
+      alerts_path: "/Library/Ossec/logs/alerts/alerts.json"
+      poll_interval_seconds: 0.5

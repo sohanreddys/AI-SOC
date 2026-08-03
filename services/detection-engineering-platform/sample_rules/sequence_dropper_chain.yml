@@ -1,0 +1,30 @@
+id: SEQUENCE-DROPPER-CHAIN-001
+title: Download, then execute, then establish persistence
+type: sequence
+status: enabled
+level: critical
+description: >
+  The classic dropper chain, in order: a file is downloaded, then
+  executed, then a persistence artifact is written -- three events that
+  are individually mundane but, in this specific order within ten
+  minutes, describe a real compromise story.
+author: detection-engineering-platform
+tags: [persistence, execution]
+group_by: [host]
+window_seconds: 600
+steps:
+  - name: download
+    condition:
+      event_type: file_downloaded
+  - name: execute
+    condition:
+      event_type: process_start
+  - name: persist
+    condition:
+      event_type: file_created
+      description|contains: LaunchAgents
+mitre:
+  - {technique_id: T1105, technique_name: Ingress Tool Transfer, tactic: Command and Control, confidence: high}
+  - {technique_id: T1547.011, technique_name: Boot or Logon Autostart Execution, tactic: Persistence, confidence: high}
+false_positives:
+  - A legitimate software installer that downloads, runs, and registers a real LaunchAgent for itself
