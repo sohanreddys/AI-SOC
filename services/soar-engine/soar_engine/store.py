@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -105,9 +106,11 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     expires_at REAL,
     decided_by TEXT,
     decided_at REAL,
-    reason TEXT
+    reason TEXT,
+    requested_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approval_requests (status, requested_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_step ON approval_requests (step_execution_id, requested_at);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
@@ -153,8 +156,37 @@ class SOARStore:
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # check_same_thread=False (module docstring) makes it legal to
+        # call this connection from another thread, but Python's sqlite3
+        # module keeps non-thread-safe bookkeeping around a connection's
+        # implicit transaction state -- two threads concurrently inside
+        # a `with self._conn:` block on the *same* connection object can
+        # raise "bad parameter or other API misuse", independent of
+        # whatever the SQL itself says. This lock serializes Python-level
+        # access to the one place that actually matters for File 4's
+        # concurrency requirement (decide_pending_step's approve/reject
+        # race) without changing the one-shared-connection architecture
+        # every other method here already relies on.
+        self._decision_lock = threading.Lock()
         with self._conn:
             self._conn.executescript(_SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """No migration framework in this project (see module docstring)
+        -- `CREATE TABLE IF NOT EXISTS` handles brand-new databases, and
+        this handles the one case that can't: a column added to a table
+        that may already exist with real rows in it. `requested_by` was
+        added to `approval_requests` after this table was already
+        shipping; a plain `ALTER TABLE` would fail on a fresh DB where
+        the CREATE above already included the column, and `DROP`/
+        recreate would destroy real approval history, which the brief
+        explicitly rules out. `PRAGMA table_info` + a conditional ALTER
+        is idempotent and safe to run on every startup."""
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(approval_requests)")}
+        if "requested_by" not in columns:
+            with self._conn:
+                self._conn.execute("ALTER TABLE approval_requests ADD COLUMN requested_by TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -316,9 +348,9 @@ class SOARStore:
     def create_approval_request(self, request: ApprovalRequest) -> None:
         with self._conn:
             self._conn.execute(
-                "INSERT INTO approval_requests (id, run_id, step_execution_id, status, requested_at, expires_at, decided_by, decided_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO approval_requests (id, run_id, step_execution_id, status, requested_at, expires_at, decided_by, decided_at, reason, requested_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (request.id, request.run_id, request.step_execution_id, request.status.value, request.requested_at,
-                 request.expires_at, request.decided_by, request.decided_at, request.reason),
+                 request.expires_at, request.decided_by, request.decided_at, request.reason, request.requested_by),
             )
 
     def update_approval_request(self, request: ApprovalRequest) -> None:
@@ -331,6 +363,42 @@ class SOARStore:
     def get_approval_request(self, approval_id: str) -> ApprovalRequest | None:
         row = self._conn.execute("SELECT * FROM approval_requests WHERE id = ?", (approval_id,)).fetchone()
         return _approval_from_row(row) if row else None
+
+    def get_approval_request_for_step(self, step_execution_id: str) -> ApprovalRequest | None:
+        """A step only ever pauses (and gets an approval_requests row)
+        once in this engine's design -- but be defensive and take the
+        most recent if that ever changes, rather than an arbitrary row."""
+        row = self._conn.execute(
+            "SELECT * FROM approval_requests WHERE step_execution_id = ? ORDER BY requested_at DESC LIMIT 1", (step_execution_id,),
+        ).fetchone()
+        return _approval_from_row(row) if row else None
+
+    def decide_pending_step(self, step_execution_id: str, *, approve: bool, decided_by: str, reason: str | None, now: float) -> bool:
+        """Atomically transitions a step (and its approval request) out
+        of AWAITING_APPROVAL/PENDING -- returns False, doing nothing, if
+        the step was not in that state at the instant this ran. This is
+        what makes two concurrent decisions on the same step race-safe:
+        SQLite serializes writers to one at a time, and only the
+        transaction whose `WHERE status = ?` actually matches performs
+        the write; a loser's WHERE clause matches zero rows and its
+        UPDATE is a no-op, not a second real transition. Replaces the
+        previous read-in-Python-then-unconditionally-write pattern,
+        which let both callers in a race each observe AWAITING_APPROVAL
+        and each successfully overwrite it."""
+        new_step_status = StepStatus.APPROVED if approve else StepStatus.REJECTED
+        new_approval_status = ApprovalStatus.APPROVED if approve else ApprovalStatus.REJECTED
+        with self._decision_lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE step_executions SET status = ?, approved_by = ?, approved_at = ? WHERE id = ? AND status = ?",
+                (new_step_status.value, decided_by, now, step_execution_id, StepStatus.AWAITING_APPROVAL.value),
+            )
+            if cur.rowcount != 1:
+                return False
+            self._conn.execute(
+                "UPDATE approval_requests SET status = ?, decided_by = ?, decided_at = ?, reason = ? WHERE step_execution_id = ? AND status = ?",
+                (new_approval_status.value, decided_by, now, reason, step_execution_id, ApprovalStatus.PENDING.value),
+            )
+            return True
 
     def list_pending_approvals(self, *, limit: int = 100) -> list[ApprovalRequest]:
         rows = self._conn.execute(
@@ -397,4 +465,5 @@ def _approval_from_row(row: sqlite3.Row) -> ApprovalRequest:
     return ApprovalRequest(
         id=row["id"], run_id=row["run_id"], step_execution_id=row["step_execution_id"], status=ApprovalStatus(row["status"]),
         requested_at=row["requested_at"], expires_at=row["expires_at"], decided_by=row["decided_by"], decided_at=row["decided_at"], reason=row["reason"],
+        requested_by=row["requested_by"],
     )

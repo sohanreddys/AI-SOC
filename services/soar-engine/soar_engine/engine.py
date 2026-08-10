@@ -144,7 +144,17 @@ class PlaybookEngine:
         return self._get_run(run_id)
 
     def _pause_for_approval(self, step: StepExecution, *, actor: str, playbook_id: str) -> None:
-        approval = ApprovalRequest(run_id=step.run_id, step_execution_id=step.id, expires_at=time.time() + self._approval_timeout_seconds)
+        # `actor` here is whatever started this run (start_run's own
+        # `actor` param, threaded through advance_run) -- for an
+        # HTTP-triggered run that's now the authenticated principal
+        # service.py resolves (see soar_engine.auth.current_principal),
+        # not a client-supplied body field; for TriggerWorker it's the
+        # fixed system principal. Recorded here, at creation time, so
+        # self-approval prevention (service.py's approve_step/
+        # reject_step) has a trusted value to compare the approver
+        # against -- never derived at decision time from anything the
+        # approve/reject caller supplies.
+        approval = ApprovalRequest(run_id=step.run_id, step_execution_id=step.id, expires_at=time.time() + self._approval_timeout_seconds, requested_by=actor)
         self._store.create_approval_request(approval)
         step.status = StepStatus.AWAITING_APPROVAL
         self._store.update_step_execution(step)
@@ -195,21 +205,20 @@ class PlaybookEngine:
         step = self._store.get_step_execution(step_execution_id)
         if step is None:
             raise ValueError(f"no such step execution: {step_execution_id}")
-        if step.status != StepStatus.AWAITING_APPROVAL:
-            raise ValueError(f"step {step_execution_id} is not awaiting approval (status={step.status.value})")
 
-        approval = self._store.list_pending_approvals(limit=10_000)
-        matching = next((a for a in approval if a.step_execution_id == step_execution_id), None)
         now = time.time()
-        if matching is not None:
-            matching.status = ApprovalStatus.APPROVED if approve else ApprovalStatus.REJECTED
-            matching.decided_by, matching.decided_at, matching.reason = actor, now, reason
-            self._store.update_approval_request(matching)
+        # One atomic conditional UPDATE, not read-status-then-write: two
+        # concurrent decisions on the same step (two /approve calls, or
+        # an approve racing a reject) can now never both succeed -- see
+        # SOARStore.decide_pending_step's own docstring. The loser gets
+        # exactly the same "not awaiting approval" error a caller would
+        # already see for a step decided moments earlier.
+        if not self._store.decide_pending_step(step_execution_id, approve=approve, decided_by=actor, reason=reason, now=now):
+            current = self._store.get_step_execution(step_execution_id)
+            status = current.status.value if current is not None else "unknown"
+            raise ValueError(f"step {step_execution_id} is not awaiting approval (status={status})")
 
         run_row = self._store.get_run(step.run_id)
-        step.status = StepStatus.APPROVED if approve else StepStatus.REJECTED
-        step.approved_by, step.approved_at = actor, now
-        self._store.update_step_execution(step)
         self._store.append_audit(AuditEntry(
             event_type="step_approved" if approve else "step_rejected", actor=actor, run_id=step.run_id,
             step_execution_id=step.id, playbook_id=run_row["playbook_id"] if run_row else None, detail={"reason": reason},

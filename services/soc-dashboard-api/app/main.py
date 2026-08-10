@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import require_bearer_token, warn_if_unauthenticated
+from .circuit_breaker import CircuitBreaker
 from .config import (
     DEMO_TICK_INTERVAL_SECONDS,
     REFRESH_INTERVAL_SECONDS,
@@ -64,12 +65,38 @@ async def lifespan(app: FastAPI):
     # why this is on-demand compute, not a cached read -- so this timeout
     # is deliberately longer than a typical proxied call.
     app.state.explain_client = httpx.Client(base_url=load_explainable_ai_url(), timeout=30.0)
+    # Guards the explain_client above -- see app/circuit_breaker.py and
+    # app/routers/explain.py's own docstring on why a proxy to an
+    # on-demand-compute backend needs one: without it, every request
+    # during an explainable-ai outage pays the full 30s timeout
+    # individually, which can exhaust this process's sync-route thread
+    # pool under real load. 5 consecutive failures opens the circuit;
+    # 20s (well under a typical container restart) before the next
+    # caller gets to probe it again.
+    app.state.explain_circuit_breaker = CircuitBreaker("explainable-ai", failure_threshold=5, recovery_timeout=20.0)
     # soar-engine's own routes are all fast, synchronous store/engine
     # operations (no SHAP/LLM compute in the request path the way
     # explain_client's timeout accounts for) -- a shorter timeout so a
     # genuinely unreachable soar-engine fails fast instead of holding a
     # dashboard request open for 30s.
-    app.state.soar_client = httpx.Client(base_url=load_soar_engine_url(), timeout=15.0)
+    # soar-engine now requires its own bearer token on every route except
+    # /health (see that service's own auth.py, added in the previous
+    # phase) -- attached here as a *default* header on the shared client
+    # so every existing call site in routers/soar.py authenticates
+    # automatically, without that router (or the browser, which never
+    # sees this value) needing to know a token exists at all. Same
+    # opt-in-when-unset degrade as everywhere else in this project: no
+    # env var set here means no Authorization header sent, which matches
+    # soar-engine's own "unset token = no enforcement" default, so an
+    # unconfigured local dev stack keeps working unchanged. The moment an
+    # operator sets AISOC_SOAR_ENGINE_TOKEN on soar-engine's side, the
+    # identical value must be set here too (see docker-compose.yml) or
+    # every proxied call starts failing with a real 401.
+    soar_headers = {}
+    soar_token = os.environ.get("AISOC_SOAR_ENGINE_TOKEN")
+    if soar_token:
+        soar_headers["Authorization"] = f"Bearer {soar_token}"
+    app.state.soar_client = httpx.Client(base_url=load_soar_engine_url(), timeout=15.0, headers=soar_headers)
     app.state.notifier = LiveNotifier(os.environ.get("AISOC_REDIS_URL"))
     await app.state.notifier.start()
     task = asyncio.create_task(_live_update_loop(app))

@@ -18,6 +18,7 @@ import json
 import logging
 import threading
 
+from .auth import SYSTEM_TRIGGER_WORKER_PRINCIPAL
 from .config import detections_path
 from .engine import PlaybookEngine
 from .file_tail import FileTailer
@@ -55,7 +56,7 @@ class TriggerWorker:
                 continue
             try:
                 for playbook in self._engine.find_matching_playbooks(detection):
-                    self._engine.start_run(playbook, detection=detection, simulate=self._simulate_default, actor="trigger")
+                    self._engine.start_run(playbook, detection=detection, simulate=self._simulate_default, actor=SYSTEM_TRIGGER_WORKER_PRINCIPAL)
             except Exception:
                 logger.exception("failed to process detection %s", detection.get("detection_id"))
 

@@ -23,13 +23,16 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from .auth import Permission, current_principal, require_permission, warn_if_unauthenticated
+from .config import allowed_origins, rate_limit_enabled, rate_limit_policies, redis_url
 from .engine import PlaybookEngine
-from .models import Playbook, PlaybookRun, PlaybookStatus, RunStatus, StepExecution
+from .models import AuditEntry, Playbook, PlaybookRun, PlaybookStatus, RunStatus, StepExecution
 from .playbook_yaml import PlaybookYAMLError, parse_playbook_yaml
+from .rate_limit import RateLimitCategory, RateLimitPolicy, RateLimiter
 from .store import SOARStore
 from .worker import TriggerWorker
 
@@ -94,6 +97,7 @@ class RollbackRunRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    warn_if_unauthenticated()
     store = SOARStore()
     engine = PlaybookEngine(store)
     app.state.store = store
@@ -101,14 +105,58 @@ async def lifespan(app: FastAPI):
     worker = TriggerWorker(engine)
     worker.start()
     app.state.worker = worker
+    # File 7 -- brute-force guarding on auth attempts plus per-principal
+    # ceilings on read/write/approval traffic. Redis-backed (shared
+    # across replicas) when AISOC_REDIS_URL is configured and reachable;
+    # otherwise degrades per-category -- see rate_limit.py's module
+    # docstring for exactly which categories fail open (a bounded,
+    # process-local fallback) vs fail closed (503) when Redis is down.
+    policies = {RateLimitCategory(k): RateLimitPolicy(limit=v[0], window_seconds=v[1]) for k, v in rate_limit_policies().items()}
+    app.state.rate_limiter = RateLimiter(redis_url=redis_url(), enabled=rate_limit_enabled(), policies=policies)
     logger.info("soar-engine ready — tailing detections, watching approvals")
     yield
     worker.stop()
     store.close()
+    app.state.rate_limiter.close()
 
 
 app = FastAPI(title="AI-SOAR Engine", version="1.0.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+# The browser is not supposed to reach this service directly at all --
+# soc-dashboard-api's authenticated proxy (app/routers/soar.py) is the
+# only intended path, and File 5 already removed soar-engine's Docker
+# host port -- so this is defense-in-depth for if that network exposure
+# ever changes, not the primary control. Reuses soc-dashboard-api's own
+# AISOC_CORS_ORIGINS convention verbatim (see config.allowed_origins())
+# rather than a wildcard or a second CORS variable. allow_credentials
+# stays False, matching that same precedent: every route here is
+# bearer-token authenticated (see auth.py), never cookie-based, so
+# credentialed cross-origin requests have nothing to authenticate with.
+# Methods/headers are the actual minimum this API uses (confirmed by
+# grep: every route is GET or POST; the only headers any route reads
+# are Authorization and Content-Type) -- OPTIONS is required for the
+# CORS preflight itself, not a route this API serves.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+# Each route below (except /health) requires the specific permission its
+# operation actually needs -- a no-op (open) when no role token is
+# configured at all, enforced the moment any one is (see auth.py's
+# require_permission / Role / Permission). Replaces the old blanket
+# "any valid token" gate: this service can trigger real playbook runs
+# and approve/execute destructive actions, so a caller who can only
+# read must not also be able to do those things
+# (docs/ENTERPRISE_SECURITY_REVIEW_II.md §2, C1 — the original finding
+# this whole security-gate phase closes).
+_read = [Depends(require_permission(Permission.SOAR_READ))]
+_playbook_write = [Depends(require_permission(Permission.SOAR_PLAYBOOK_WRITE))]
+_execute = [Depends(require_permission(Permission.SOAR_EXECUTE))]
+_approve = [Depends(require_permission(Permission.SOAR_APPROVE))]
+_audit_read = [Depends(require_permission(Permission.SOAR_AUDIT))]
 
 
 def _store(app_: FastAPI) -> SOARStore:
@@ -119,18 +167,55 @@ def _engine(app_: FastAPI) -> PlaybookEngine:
     return app_.state.engine
 
 
+def _deny_if_self_approval(step_execution_id: str, http_request: Request) -> None:
+    """Self-approval prevention (File 4): the authenticated approver must
+    not be the same trusted principal that caused this approval request
+    to exist. Comparison uses ONLY server-resolved principals --
+    current_principal() (from the bearer token File 3 already
+    authenticated) and ApprovalRequest.requested_by (set at creation
+    time by PlaybookEngine._pause_for_approval, itself from whichever
+    authenticated principal triggered the run) -- never the request
+    body's `actor`, which is exactly what an attacker controls; using it
+    for this comparison would be the "if actor != requested_by" security
+    theater the brief explicitly warns against.
+
+    A no-op (no denial) when there is nothing trustworthy to compare:
+    auth fully open (current_principal is None), or the stored
+    requested_by is unknown (a legacy pre-migration row, or a run
+    started before a trusted principal existed to record). Either way
+    this can only ever reject a *provable* match, never fabricate one.
+    """
+    principal = current_principal(http_request)
+    if principal is None:
+        return
+    approval = _store(app).get_approval_request_for_step(step_execution_id)
+    if approval is None or approval.requested_by is None or approval.requested_by != principal:
+        return
+
+    logger.warning("self-approval denied: principal=%s step_execution_id=%s", principal, step_execution_id)
+    try:
+        run_row = _store(app).get_run(approval.run_id)
+        _store(app).append_audit(AuditEntry(
+            event_type="approval_denied", actor=principal, run_id=approval.run_id, step_execution_id=step_execution_id,
+            playbook_id=run_row["playbook_id"] if run_row else None, detail={"reason": "self_approval"},
+        ))
+    except Exception:
+        logger.exception("failed to record self-approval-denial audit event — continuing to deny the request")
+    raise HTTPException(403, "cannot approve or reject an approval you triggered yourself")
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {"status": "ok"}
 
 
-@app.get("/playbooks")
+@app.get("/playbooks", dependencies=_read)
 def list_playbooks(status: str | None = None) -> list[dict[str, Any]]:
     status_enum = PlaybookStatus(status) if status else None
     return _store(app).list_playbooks(status=status_enum)
 
 
-@app.get("/playbooks/{playbook_id}")
+@app.get("/playbooks/{playbook_id}", dependencies=_read)
 def get_playbook(playbook_id: str, version: int | None = None) -> dict[str, Any]:
     pb = _store(app).get_playbook(playbook_id, version=version)
     if pb is None:
@@ -138,12 +223,12 @@ def get_playbook(playbook_id: str, version: int | None = None) -> dict[str, Any]
     return _playbook_dict(pb)
 
 
-@app.get("/playbooks/{playbook_id}/versions")
+@app.get("/playbooks/{playbook_id}/versions", dependencies=_read)
 def list_playbook_versions(playbook_id: str) -> list[dict[str, Any]]:
     return _store(app).list_playbook_versions(playbook_id)
 
 
-@app.post("/playbooks")
+@app.post("/playbooks", dependencies=_playbook_write)
 def save_playbook(request: SavePlaybookRequest) -> dict[str, Any]:
     try:
         playbook = parse_playbook_yaml(request.yaml)
@@ -153,19 +238,19 @@ def save_playbook(request: SavePlaybookRequest) -> dict[str, Any]:
     return _playbook_dict(saved)
 
 
-@app.post("/playbooks/{playbook_id}/enable")
+@app.post("/playbooks/{playbook_id}/enable", dependencies=_playbook_write)
 def enable_playbook(playbook_id: str, request: StatusChangeRequest) -> dict[str, Any]:
     _store(app).set_playbook_status(playbook_id, PlaybookStatus.ENABLED, actor=request.actor)
     return {"playbook_id": playbook_id, "status": "enabled"}
 
 
-@app.post("/playbooks/{playbook_id}/disable")
+@app.post("/playbooks/{playbook_id}/disable", dependencies=_playbook_write)
 def disable_playbook(playbook_id: str, request: StatusChangeRequest) -> dict[str, Any]:
     _store(app).set_playbook_status(playbook_id, PlaybookStatus.DISABLED, actor=request.actor)
     return {"playbook_id": playbook_id, "status": "disabled"}
 
 
-@app.post("/playbooks/{playbook_id}/rollback")
+@app.post("/playbooks/{playbook_id}/rollback", dependencies=_playbook_write)
 def rollback_playbook(playbook_id: str, request: RollbackPlaybookRequest) -> dict[str, Any]:
     rolled = _store(app).rollback_playbook(playbook_id, to_version=request.to_version, author=request.author)
     if rolled is None:
@@ -173,13 +258,13 @@ def rollback_playbook(playbook_id: str, request: RollbackPlaybookRequest) -> dic
     return _playbook_dict(rolled)
 
 
-@app.get("/runs")
+@app.get("/runs", dependencies=_read)
 def list_runs(playbook_id: str | None = None, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
     status_enum = RunStatus(status) if status else None
     return _store(app).list_runs(playbook_id=playbook_id, status=status_enum, limit=limit)
 
 
-@app.get("/runs/{run_id}")
+@app.get("/runs/{run_id}", dependencies=_read)
 def get_run(run_id: str) -> dict[str, Any]:
     run = _store(app).get_run(run_id)
     if run is None:
@@ -188,16 +273,24 @@ def get_run(run_id: str) -> dict[str, Any]:
     return {**run, "steps": [_step_dict(s) for s in steps]}
 
 
-@app.post("/runs")
-def trigger_run(request: TriggerRunRequest) -> dict[str, Any]:
+@app.post("/runs", dependencies=_execute)
+def trigger_run(request: TriggerRunRequest, http_request: Request) -> dict[str, Any]:
     playbook = _store(app).get_playbook(request.playbook_id)
     if playbook is None:
         raise HTTPException(404, f"no such playbook: {request.playbook_id}")
-    run = _engine(app).start_run(playbook, detection=request.detection or None, simulate=request.simulate, actor="api")
+    # The authenticated principal (require_permission already resolved
+    # it onto request.state), not a client-supplied field -- this is
+    # what File 4's self-approval prevention later compares an approver
+    # against as `requested_by` (see PlaybookEngine._pause_for_approval).
+    # Falls back to the pre-RBAC "api" label only when no role token is
+    # configured anywhere (fully open dev mode -- current_principal
+    # returns None there), preserving that mode's existing audit output.
+    actor = current_principal(http_request) or "api"
+    run = _engine(app).start_run(playbook, detection=request.detection or None, simulate=request.simulate, actor=actor)
     return _run_dict(run)
 
 
-@app.post("/runs/{run_id}/rollback")
+@app.post("/runs/{run_id}/rollback", dependencies=_execute)
 def rollback_run(run_id: str, request: RollbackRunRequest) -> dict[str, Any]:
     if _store(app).get_run(run_id) is None:
         raise HTTPException(404, f"no such run: {run_id}")
@@ -205,29 +298,37 @@ def rollback_run(run_id: str, request: RollbackRunRequest) -> dict[str, Any]:
     return {"run_id": run_id, "results": results}
 
 
-@app.get("/approvals/pending")
+@app.get("/approvals/pending", dependencies=_read)
 def list_pending_approvals() -> list[dict[str, Any]]:
     return [asdict(a) | {"status": a.status.value} for a in _store(app).list_pending_approvals()]
 
 
-@app.post("/steps/{step_execution_id}/approve")
-def approve_step(step_execution_id: str, request: DecisionRequest) -> dict[str, Any]:
+@app.post("/steps/{step_execution_id}/approve", dependencies=_approve)
+def approve_step(step_execution_id: str, request: DecisionRequest, http_request: Request) -> dict[str, Any]:
+    _deny_if_self_approval(step_execution_id, http_request)
+    # The authenticated principal is the trusted approver identity when
+    # one exists -- request.actor is only ever used as a fallback label
+    # in fully-open dev mode (current_principal is None there), never as
+    # the authoritative approver once RBAC is actually enforced.
+    actor = current_principal(http_request) or request.actor
     try:
-        step = _engine(app).approve_step(step_execution_id, actor=request.actor, reason=request.reason)
+        step = _engine(app).approve_step(step_execution_id, actor=actor, reason=request.reason)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return _step_dict(step)
 
 
-@app.post("/steps/{step_execution_id}/reject")
-def reject_step(step_execution_id: str, request: DecisionRequest) -> dict[str, Any]:
+@app.post("/steps/{step_execution_id}/reject", dependencies=_approve)
+def reject_step(step_execution_id: str, request: DecisionRequest, http_request: Request) -> dict[str, Any]:
+    _deny_if_self_approval(step_execution_id, http_request)
+    actor = current_principal(http_request) or request.actor
     try:
-        step = _engine(app).reject_step(step_execution_id, actor=request.actor, reason=request.reason)
+        step = _engine(app).reject_step(step_execution_id, actor=actor, reason=request.reason)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return _step_dict(step)
 
 
-@app.get("/audit")
+@app.get("/audit", dependencies=_audit_read)
 def list_audit(run_id: str | None = None, playbook_id: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
     return _store(app).list_audit(run_id=run_id, playbook_id=playbook_id, limit=limit)
