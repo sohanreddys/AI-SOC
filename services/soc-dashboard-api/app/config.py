@@ -16,23 +16,30 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+def _repo_root_or_cwd() -> Path:
+    # Same defensive technique _default_logs_dir() already uses below, and
+    # for the same reason: this file lives 3 directories under the repo
+    # root in a local checkout (services/soc-dashboard-api/app/config.py)
+    # but is copied shallower inside the container image, where
+    # `.parents[3]` doesn't exist at all. Shared by every "local checkout,
+    # not Docker" fallback in this module — see the four loaders below,
+    # none of which had this fallback before (they defaulted straight to
+    # a container-only path with nothing to fall back to outside Docker,
+    # unlike load_paths()'s own long-standing _default_logs_dir()) — the
+    # concrete, observed symptom was every dashboard section that isn't
+    # backed by the demo-data-covered `Paths` above (UEBA, Model
+    # Monitoring, Explainable AI, SOAR) staying empty for anyone running
+    # `uvicorn app.main:app` directly rather than through docker-compose.
+    candidate = Path(__file__).resolve()
+    parents = candidate.parents
+    return parents[3] if len(parents) > 3 else Path.cwd()
+
+
 def _default_logs_dir() -> Path:
     # Only ever consulted when AISOC_LOGS_DIR is unset — every container
     # in docker-compose.yml sets it explicitly to /data/logs, so this path
-    # exists purely for a local checkout run outside Docker. It used to be
-    # computed once at import time via a hardcoded `.parents[3]`, which
-    # assumed this file always lives exactly 3 directories below the repo
-    # root — true for a local checkout (services/soc-dashboard-api/app/
-    # config.py) but not inside the container image, where it's copied to
-    # a shallower /app/app/config.py and `.parents[3]` doesn't exist at
-    # all (a real IndexError this Dockerfile's own healthcheck caught).
-    # Computed lazily and defensively now: fall back to the current
-    # working directory's `logs/` if the repo layout assumption doesn't
-    # hold, rather than crashing on import before AISOC_LOGS_DIR is even
-    # checked.
-    candidate = Path(__file__).resolve()
-    parents = candidate.parents
-    return parents[3] / "logs" if len(parents) > 3 else Path.cwd() / "logs"
+    # exists purely for a local checkout run outside Docker.
+    return _repo_root_or_cwd() / "logs"
 
 
 @dataclass(frozen=True)
@@ -66,7 +73,12 @@ def load_model_monitor_paths() -> ModelMonitorPaths:
     # model_monitor/main.py's AISOC_MODEL_MONITOR_DATA_DIR. Both
     # services mount the same aisoc_model_monitor volume in
     # docker-compose.yml so this API can read what that one writes.
-    data_dir = Path(os.environ.get("AISOC_MODEL_MONITOR_DATA_DIR", "/data/model_monitor"))
+    # Outside Docker, AISOC_MODEL_MONITOR_DATA_DIR is unset on both sides
+    # unless someone sets it by hand on both -- fall back to that
+    # service's own repo-relative data/ dir, the same directory
+    # `model-monitor` itself should be pointed at for a matching local run.
+    default_dir = _repo_root_or_cwd() / "services" / "model-monitor" / "data"
+    data_dir = Path(os.environ.get("AISOC_MODEL_MONITOR_DATA_DIR") or default_dir)
     return ModelMonitorPaths(registry_db=data_dir / "registry.db", metrics_db=data_dir / "metrics.db")
 
 
@@ -83,7 +95,12 @@ def load_ueba_paths() -> UEBAPaths:
     # this API can read what that one writes; the filename ("ueba.db")
     # must match the Dockerfile's AISOC_UEBA_ENGINE_DB, since this side
     # only gets the directory, not the exact file, from the environment.
-    data_dir = Path(os.environ.get("AISOC_UEBA_ENGINE_DATA_DIR", "/data/ueba_engine"))
+    # Outside Docker this falls back to services/ueba-engine/data --
+    # ueba_engine/config.py's own default_db_path() already resolves
+    # there with no env var set, so an un-configured local run of both
+    # services agrees on the same file with zero setup.
+    default_dir = _repo_root_or_cwd() / "services" / "ueba-engine" / "data"
+    data_dir = Path(os.environ.get("AISOC_UEBA_ENGINE_DATA_DIR") or default_dir)
     return UEBAPaths(db=data_dir / "ueba.db")
 
 
@@ -102,7 +119,10 @@ def load_explainable_ai_url() -> str:
     # volume to read here: an explanation is computed on demand (SHAP +
     # an optional LLM call) when this route is hit, so this API reaches
     # explainable-ai over HTTP instead -- see app/routers/explain.py.
-    return os.environ.get("AISOC_EXPLAINABLE_AI_URL", "http://explainable-ai:8002")
+    # "explainable-ai" as a hostname only resolves inside the Docker
+    # network (docker-compose.yml's service name); outside it, fall back
+    # to localhost on that same documented port rather than a DNS error.
+    return os.environ.get("AISOC_EXPLAINABLE_AI_URL") or "http://localhost:8002"
 
 
 def load_soar_engine_url() -> str:
@@ -112,7 +132,9 @@ def load_soar_engine_url() -> str:
     # pending playbook step, trigger a run) -- the first write-capable
     # proxy in this API, see app/routers/soar.py -- so this always
     # forwards over HTTP rather than reading a shared file.
-    return os.environ.get("AISOC_SOAR_ENGINE_URL", "http://soar-engine:8010")
+    # Same Docker-only-hostname problem as explainable-ai above --
+    # "soar-engine" doesn't resolve outside the Compose network.
+    return os.environ.get("AISOC_SOAR_ENGINE_URL") or "http://localhost:8010"
 
 
 def allowed_origins() -> list[str]:

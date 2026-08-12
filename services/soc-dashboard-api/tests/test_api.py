@@ -1,4 +1,6 @@
 import json
+import os
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -212,6 +214,172 @@ class TestDemoData:
         body = response.json()
         assert body["is_demo_data"] is True
         assert all(s["status"] == "unknown" for s in body["services"])
+
+
+class TestSystemHealth:
+    """Dedicated coverage for system_health()'s two fixes: per-service
+    status is decided independently (no more global self._is_demo gate —
+    see test_missing_detections_file_is_unknown_without_affecting_other_services,
+    the direct regression test for that), and events_last_hour is a real
+    count derived from each record's own timestamp, not a hardcoded 0."""
+
+    @staticmethod
+    def _iso(dt: datetime) -> str:
+        return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    @staticmethod
+    def _paths(tmp_path) -> Paths:
+        return Paths(
+            raw_events=tmp_path / "raw" / "events.jsonl",
+            detections=tmp_path / "detections" / "detections.jsonl",
+            normalized_events=tmp_path / "normalized" / "normalized_events.jsonl",
+            ai_findings=tmp_path / "ai_findings" / "ai_findings.jsonl",
+            analyst_reports=tmp_path / "analyst_reports" / "analyst_reports.jsonl",
+        )
+
+    @staticmethod
+    def _service(health: dict, name: str) -> dict:
+        return next(s for s in health["services"] if s["service"] == name)
+
+    def test_fresh_collection_telemetry_is_healthy(self, tmp_path):
+        paths = self._paths(tmp_path)
+        now = datetime.now(timezone.utc)
+        _write_jsonl(paths.raw_events, [{"event_id": "e1", "timestamp": self._iso(now)}])
+
+        health = DataStore(paths).system_health()
+
+        assert self._service(health, "collection-engine")["status"] == "healthy"
+
+    def test_fresh_normalization_telemetry_is_healthy(self, tmp_path):
+        paths = self._paths(tmp_path)
+        now = datetime.now(timezone.utc)
+        _write_jsonl(paths.normalized_events, [{"event_id": "e1", "timestamp": self._iso(now)}])
+
+        health = DataStore(paths).system_health()
+
+        assert self._service(health, "normalization-engine")["status"] == "healthy"
+
+    def test_missing_detections_file_is_unknown_without_affecting_other_services(self, tmp_path):
+        paths = self._paths(tmp_path)
+        now = datetime.now(timezone.utc)
+        _write_jsonl(paths.raw_events, [{"event_id": "e1", "timestamp": self._iso(now)}])
+        _write_jsonl(paths.normalized_events, [{"event_id": "e1", "timestamp": self._iso(now)}])
+        # detections.jsonl deliberately never written -- this is the exact
+        # scenario that used to force self._is_demo=True and, with it,
+        # every other service's status to "unknown" regardless of their
+        # own real, fresh telemetry.
+
+        health = DataStore(paths).system_health()
+
+        detection = self._service(health, "detection-engine")
+        assert detection["status"] == "unknown"
+        assert detection["last_event_at"] is None
+        assert self._service(health, "collection-engine")["status"] == "healthy"
+        assert self._service(health, "normalization-engine")["status"] == "healthy"
+
+    def test_fresh_ai_findings_is_healthy(self, tmp_path):
+        paths = self._paths(tmp_path)
+        now = datetime.now(timezone.utc)
+        _write_jsonl(paths.ai_findings, [{"type": "incident_summary", "detection_id": "d1", "summary": "x", "timestamp": self._iso(now)}])
+
+        health = DataStore(paths).system_health()
+
+        assert self._service(health, "ai-engine")["status"] == "healthy"
+
+    def test_stale_telemetry_reports_stale(self, tmp_path):
+        paths = self._paths(tmp_path)
+        old = datetime.now(timezone.utc) - timedelta(minutes=20)
+        _write_jsonl(paths.raw_events, [{"event_id": "e1", "timestamp": self._iso(old)}])
+        old_epoch = old.timestamp()
+        os.utime(paths.raw_events, (old_epoch, old_epoch))  # backdate mtime -- _write_jsonl always writes at "now"
+
+        health = DataStore(paths).system_health()
+
+        assert self._service(health, "collection-engine")["status"] == "stale"
+
+    def test_missing_telemetry_file_reports_unknown(self, tmp_path):
+        paths = self._paths(tmp_path)
+        # nothing written for llm-security-analyst at all
+
+        health = DataStore(paths).system_health()
+
+        analyst = self._service(health, "llm-security-analyst")
+        assert analyst["status"] == "unknown"
+        assert analyst["last_event_at"] is None
+        assert analyst["events_last_hour"] == 0
+
+    def test_events_last_hour_counts_only_records_in_the_trailing_window(self, tmp_path):
+        paths = self._paths(tmp_path)
+        now = datetime.now(timezone.utc)
+        records = [
+            {"event_id": "in-1", "timestamp": self._iso(now - timedelta(minutes=10))},
+            {"event_id": "in-2", "timestamp": self._iso(now - timedelta(minutes=30))},
+            {"event_id": "in-3", "timestamp": self._iso(now - timedelta(minutes=59))},
+            {"event_id": "out-of-window", "timestamp": self._iso(now - timedelta(hours=3))},
+        ]
+        _write_jsonl(paths.raw_events, records)
+
+        health = DataStore(paths).system_health()
+
+        assert self._service(health, "collection-engine")["events_last_hour"] == 3
+
+    def test_empty_file_reports_unknown_not_healthy(self, tmp_path):
+        paths = self._paths(tmp_path)
+        paths.raw_events.parent.mkdir(parents=True, exist_ok=True)
+        paths.raw_events.touch()  # exists, zero bytes
+
+        health = DataStore(paths).system_health()
+
+        collection = self._service(health, "collection-engine")
+        assert collection["status"] == "unknown"
+        assert collection["events_last_hour"] == 0
+
+    def test_malformed_jsonl_lines_do_not_crash_or_count(self, tmp_path):
+        paths = self._paths(tmp_path)
+        now = datetime.now(timezone.utc)
+        paths.raw_events.parent.mkdir(parents=True, exist_ok=True)
+        with open(paths.raw_events, "w") as fh:
+            fh.write("{not valid json at all\n")
+            fh.write(json.dumps({"event_id": "e1", "timestamp": self._iso(now)}) + "\n")
+            fh.write("also not json\n")
+
+        health = DataStore(paths).system_health()  # must not raise
+
+        assert self._service(health, "collection-engine")["events_last_hour"] == 1
+
+    def test_missing_timestamp_field_does_not_crash_or_count(self, tmp_path):
+        paths = self._paths(tmp_path)
+        _write_jsonl(paths.raw_events, [{"event_id": "no-timestamp"}])
+
+        health = DataStore(paths).system_health()  # must not raise
+
+        assert self._service(health, "collection-engine")["events_last_hour"] == 0
+
+    def test_future_timestamp_does_not_crash(self, tmp_path):
+        paths = self._paths(tmp_path)
+        far_future = datetime.now(timezone.utc) + timedelta(days=1)
+        _write_jsonl(paths.raw_events, [{"event_id": "e1", "timestamp": self._iso(far_future)}])
+
+        health = DataStore(paths).system_health()  # must not raise
+
+        # a day in the future is well outside the small clock-skew tolerance
+        assert self._service(health, "collection-engine")["events_last_hour"] == 0
+
+    def test_mixed_valid_and_invalid_records_counts_only_the_valid_ones(self, tmp_path):
+        paths = self._paths(tmp_path)
+        now = datetime.now(timezone.utc)
+        paths.raw_events.parent.mkdir(parents=True, exist_ok=True)
+        with open(paths.raw_events, "w") as fh:
+            fh.write(json.dumps({"event_id": "valid-1", "timestamp": self._iso(now - timedelta(minutes=5))}) + "\n")
+            fh.write("not json\n")
+            fh.write(json.dumps({"event_id": "no-timestamp"}) + "\n")
+            fh.write(json.dumps({"event_id": "valid-2", "timestamp": self._iso(now - timedelta(minutes=45))}) + "\n")
+            # a naive (no-offset) timestamp -- must be treated as UTC, not crash comparing to an aware `now`
+            fh.write(json.dumps({"event_id": "naive-ts", "timestamp": now.replace(tzinfo=None).isoformat()}) + "\n")
+
+        health = DataStore(paths).system_health()  # must not raise
+
+        assert self._service(health, "collection-engine")["events_last_hour"] == 3  # valid-1, valid-2, naive-ts
 
 
 class TestWebSocketLive:

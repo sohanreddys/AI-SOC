@@ -11,6 +11,13 @@ customized per instance, so `"6"` is a documented default, not a
 guarantee for every deployment -- the same honesty this project's
 threat-intel OpenCTI integration already applies to "targets a stock
 schema."
+
+Design decision (Phase 3 File 8) -- same "server-side credential
+reference" shape as open_jira_ticket.py's own File 8 change (see that
+module's docstring for the full reasoning): `rollback_token` carries a
+`config_ref` marker, not the real username/password. `rollback()`
+re-fetches `servicenow_config()` itself instead of trusting a stored
+credential.
 """
 
 from __future__ import annotations
@@ -67,7 +74,11 @@ class GenerateServiceNowIncidentAction(BaseAction):
         return ActionResult(
             success=True, simulated=False, message=f"opened ServiceNow incident {result.get('number')}",
             detail={"number": result.get("number"), "sys_id": result.get("sys_id")},
-            rollback_token={"sys_id": result.get("sys_id"), "instance_url": config["instance_url"], "username": config["username"], "password": config["password"]},
+            # No username/password here -- see this module's docstring.
+            # instance_url is not a secret (the ServiceNow instance's own
+            # base URL), kept so rollback() targets the same instance
+            # even if the configured URL is later changed.
+            rollback_token={"sys_id": result.get("sys_id"), "instance_url": config["instance_url"], "config_ref": "servicenow:default"},
             reversible=False,
         )
 
@@ -76,10 +87,24 @@ class GenerateServiceNowIncidentAction(BaseAction):
         sys_id = token.get("sys_id")
         if not sys_id:
             return RollbackResult(success=False, message="no ServiceNow sys_id recorded to resolve")
+
+        # Re-fetch live config rather than trusting anything credential-
+        # shaped in the token -- same call execute() makes. Works
+        # equally for a token produced by the current code (which never
+        # stores a raw credential at all) and a historical token from
+        # before this fix (whose username/password, if still present,
+        # are simply never read).
+        config = servicenow_config()
+        if not all(config.get(k) for k in ("username", "password")):
+            return RollbackResult(success=False, message="ServiceNow not configured — cannot authenticate to resolve the incident")
+        instance_url = token.get("instance_url") or config.get("instance_url")
+        if not instance_url:
+            return RollbackResult(success=False, message="no ServiceNow instance URL available for rollback")
+
         try:
-            with httpx.Client(timeout=10.0, auth=(token["username"], token["password"])) as client:
+            with httpx.Client(timeout=10.0, auth=(config["username"], config["password"])) as client:
                 response = client.patch(
-                    f"{token['instance_url'].rstrip('/')}/api/now/table/incident/{sys_id}",
+                    f"{instance_url.rstrip('/')}/api/now/table/incident/{sys_id}",
                     json={"state": _RESOLVED_STATE, "close_notes": "Reverted: this incident's triggering SOAR action was rolled back."},
                     headers={"Accept": "application/json"},
                 )

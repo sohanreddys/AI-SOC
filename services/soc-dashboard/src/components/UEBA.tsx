@@ -9,6 +9,8 @@ import { Line } from "react-chartjs-2";
 import { api } from "../api";
 import { usePolling } from "../hooks";
 import type { EntityRiskInfo, UEBADetectionCategory, UEBAEntityType } from "../types";
+import { EntityGraph } from "./EntityGraph";
+import { UEBATimeline } from "./UEBATimeline";
 
 const POLL_MS = 10000;
 
@@ -76,6 +78,11 @@ export function UEBA() {
     POLL_MS,
     [selected?.entityType, selected?.entityId],
   );
+  // Unscoped, unlike `findings` above -- the timeline is a whole-fleet
+  // "what happened, in order" feed, not tied to whichever entity happens
+  // to be selected in the table.
+  const allFindings = usePolling(() => api.uebaFindings(undefined, undefined, 30), POLL_MS);
+  const graph = usePolling(() => api.uebaGraph(), POLL_MS);
 
   // Default to the highest-risk entity once the list loads.
   useEffect(() => {
@@ -183,6 +190,11 @@ export function UEBA() {
             )}
           </div>
         </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <EntityGraph graph={graph.data ?? { nodes: [], edges: [] }} loading={graph.loading} />
+        <UEBATimeline findings={allFindings.data ?? []} loading={allFindings.loading} />
       </div>
 
       <div className="panel">

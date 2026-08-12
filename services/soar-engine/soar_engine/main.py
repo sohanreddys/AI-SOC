@@ -52,7 +52,7 @@ def _cmd_simulate(args: argparse.Namespace) -> None:
         print(f"no such playbook: {args.playbook_id}", file=sys.stderr)
         raise SystemExit(1)
     detection = json.loads(open(args.detection_file).read()) if args.detection_file else {}
-    run = engine.start_run(playbook, detection=detection, simulate=True, actor="cli")
+    run = engine.start_run(playbook, detection=detection, simulate=True, actor="cli:simulate")
     print(f"run {run.id}: {run.status.value}")
     for step in store.list_step_executions(run.id):
         print(f"  [{step.status.value}] {step.step_id} ({step.action.value}): {(step.result or {}).get('message')}")
@@ -62,7 +62,14 @@ def _cmd_simulate(args: argparse.Namespace) -> None:
 def _cmd_approve(args: argparse.Namespace) -> None:
     store = SOARStore()
     engine = PlaybookEngine(store)
-    step = engine.approve_step(args.step_execution_id, actor=args.actor, reason=args.reason)
+    # File 9 (audit follow-up): prefixed, not the raw --actor value --
+    # otherwise a CLI-supplied actor is indistinguishable in the audit
+    # trail from an HTTP-authenticated "role:X" principal or the
+    # "system:trigger-worker" automated identity. This CLI is a trusted,
+    # direct-server-access tool (same trust boundary File 4 already
+    # established), not an HTTP attack surface, so this is about
+    # forensic clarity, not defending against a hostile CLI operator.
+    step = engine.approve_step(args.step_execution_id, actor=f"cli:{args.actor}", reason=args.reason)
     print(f"step {step.id}: {step.status.value}")
     store.close()
 
@@ -70,7 +77,7 @@ def _cmd_approve(args: argparse.Namespace) -> None:
 def _cmd_reject(args: argparse.Namespace) -> None:
     store = SOARStore()
     engine = PlaybookEngine(store)
-    step = engine.reject_step(args.step_execution_id, actor=args.actor, reason=args.reason)
+    step = engine.reject_step(args.step_execution_id, actor=f"cli:{args.actor}", reason=args.reason)
     print(f"step {step.id}: {step.status.value}")
     store.close()
 
@@ -85,7 +92,7 @@ def _cmd_pending_approvals(args: argparse.Namespace) -> None:
 def _cmd_rollback(args: argparse.Namespace) -> None:
     store = SOARStore()
     engine = PlaybookEngine(store)
-    results = engine.rollback_run(args.run_id, actor=args.actor)
+    results = engine.rollback_run(args.run_id, actor=f"cli:{args.actor}")
     for result in results:
         print(f"[{'ok' if result['success'] else 'FAILED'}] {result['step_id']} ({result['action']}): {result['message']}")
     store.close()

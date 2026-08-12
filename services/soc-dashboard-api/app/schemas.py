@@ -159,6 +159,7 @@ class MetricSnapshotInfo(BaseModel):
     false_positive_rate: float
     false_negative_rate: float
     computed_at: float
+    avg_latency_ms: float | None
 
 
 class DriftReportInfo(BaseModel):
@@ -210,3 +211,23 @@ class EntityScoreInfo(BaseModel):
     z_scores: dict[str, float]
     factors: list[RiskFactorInfo]
     scored_at: float
+
+
+class UEBAGraphNode(BaseModel):
+    id: str
+    entity_type: str
+    entity_id: str
+    total_score: float
+    isolation_forest_score: float | None
+
+
+class UEBAGraphEdge(BaseModel):
+    source: str
+    target: str
+    weight: int
+    last_seen: float
+
+
+class UEBAEntityGraph(BaseModel):
+    nodes: list[UEBAGraphNode]
+    edges: list[UEBAGraphEdge]

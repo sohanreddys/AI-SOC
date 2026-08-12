@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 
 from ueba_engine.baseline import DEFAULT_ALPHA
+from ueba_engine.bootstrap import ensure_realistic_entities_seeded
 from ueba_engine.config import default_db_path
 from ueba_engine.engine import UEBAEngine
 from ueba_engine.file_tail import FileTailer
@@ -36,6 +37,9 @@ def _build_engine(args: argparse.Namespace) -> tuple[UEBAStore, UEBAEngine]:
 def cmd_run(args: argparse.Namespace) -> int:
     store, engine = _build_engine(args)
     engine.load_models()
+
+    if ensure_realistic_entities_seeded(engine):
+        logger.info("seeded a realistic development fleet -- UEBA dashboard now has real data to show")
 
     stop_event = threading.Event()
 

@@ -118,6 +118,28 @@ def test_explain_caches_loaded_model_across_calls(trained_models_dir):
     assert engine._model_cache.keys() == cached.keys()
 
 
+def test_explain_degrades_to_a_warning_when_model_explanation_raises(trained_models_dir, monkeypatch):
+    # simulates a corrupted model artifact / malformed event -- anything
+    # inside SHAP/feature-extraction/decision-path raising unexpectedly.
+    # Before this was fixed, this propagated all the way out of
+    # explain() uncaught; see pipeline.py's _add_model_explanation
+    # docstring.
+    def _boom(*args, **kwargs):
+        raise ValueError("simulated feature-extraction failure")
+
+    monkeypatch.setattr("explainable_ai.pipeline.extract_event_features", _boom)
+
+    engine = ExplanationEngine(models_dir=trained_models_dir, llm_explainer=LLMExplainer())
+    explanation = engine.explain(_detection(), normalized_event=_normalized_event())  # must not raise
+
+    assert explanation.model_name is None
+    assert explanation.feature_contributions == []
+    assert any("classical-model explanation failed unexpectedly" in w for w in explanation.warnings)
+    # everything independent of the model explanation must still be populated
+    assert explanation.risk_reasoning.total_risk_score == 95
+    assert explanation.analyst_summary
+
+
 def test_explain_generated_at_is_recent(trained_models_dir):
     engine = ExplanationEngine(models_dir=trained_models_dir, llm_explainer=LLMExplainer())
     before = time.time()

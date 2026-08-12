@@ -28,6 +28,19 @@ def detections_path() -> Path:
     return _repo_root() / "logs" / "detections" / "detections.jsonl"
 
 
+def sample_playbooks_dir() -> Path:
+    """The shipped sample playbook YAML files (bootstrap.py, Phase 3
+    File 11) -- `services/soar-engine/playbooks/` in local dev, copied
+    to `/app/playbooks` by the Dockerfile (`COPY playbooks/
+    ./playbooks/`) at the same path relative to `_service_root()`, so
+    this resolves correctly in both environments with no Dockerfile
+    change needed."""
+    override = os.environ.get("AISOC_SOAR_SAMPLE_PLAYBOOKS_DIR")
+    if override:
+        return Path(override)
+    return _service_root() / "playbooks"
+
+
 def default_db_path() -> Path:
     override = os.environ.get("AISOC_SOAR_ENGINE_DB")
     if override:
@@ -67,6 +80,48 @@ def servicenow_config() -> dict[str, str | None]:
     }
 
 
+def kafka_enabled() -> bool:
+    """File 13: off by default -- the file-tail development path
+    (detections_path() above) remains the default ingestion mechanism.
+    Inspection found no existing producer in this repo actually
+    publishes to the detections topic yet (threat-detection-engine only
+    writes detections.jsonl; kafka-streaming-layer's own detection stage
+    publishes elsewhere -- see File 13's final report), so defaulting
+    this on would silently make soar-engine wait on a topic nothing
+    feeds."""
+    return os.environ.get("AISOC_KAFKA_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def kafka_bootstrap_servers() -> str:
+    """Same variable name kafka-streaming-layer/streaming_sdk/config.py
+    already established (AISOC_KAFKA_BOOTSTRAP_SERVERS) -- reused
+    verbatim rather than inventing a second Kafka connection variable,
+    even though the two services can't share code (see
+    detection_source.py's own docstring)."""
+    return os.environ.get("AISOC_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+
+def kafka_topic() -> str:
+    """Defaults to the exact topic name kafka-streaming-layer/
+    streaming_sdk/topics.py registers as DETECTIONS
+    ("aisoc.detections.events") -- see detection_source.py's
+    KAFKA_DEFAULT_TOPIC -- so a future real producer on that topic needs
+    no soar-engine-side reconfiguration to be consumed."""
+    return os.environ.get("AISOC_KAFKA_TOPIC", "aisoc.detections.events")
+
+
+def kafka_consumer_group() -> str:
+    return os.environ.get("AISOC_KAFKA_CONSUMER_GROUP", "soar-engine")
+
+
+def kafka_dlq_topic() -> str | None:
+    """None (the default) means KafkaDetectionSource derives
+    "<topic>.dlq" itself, matching kafka-streaming-layer's own
+    dlq_topic_for() naming convention. Only set this to override that
+    derived name."""
+    return os.environ.get("AISOC_KAFKA_DLQ_TOPIC") or None
+
+
 def redis_url() -> str | None:
     """Same AISOC_REDIS_URL convention soc-dashboard-api's LiveNotifier
     already uses (see that service's app/live_notifier.py) -- one Redis
@@ -102,6 +157,18 @@ def rate_limit_policies() -> dict[str, tuple[int, int]]:
         "write": _parse_rate(os.environ.get("AISOC_SOAR_WRITE_RATE_LIMIT", "30/60")),
         "approve": _parse_rate(os.environ.get("AISOC_SOAR_APPROVAL_RATE_LIMIT", "20/60")),
     }
+
+
+def worker_heartbeat_timeout_seconds() -> float:
+    """File 10 -- how long TriggerWorker's tail loop can go without a
+    heartbeat before /health reports it stale. Default is 30x
+    file_tail.py's FileTailer poll_interval (0.5s, worker.py's actual
+    tail-loop cadence) -- generous headroom against normal scheduling
+    jitter while still catching a genuinely wedged loop (blocked I/O, a
+    stuck synchronous engine call) well within the Docker healthcheck's
+    own detection window (interval=10s, retries=3, start_period=10s;
+    see docker-compose.yml's soar-engine healthcheck)."""
+    return float(os.environ.get("AISOC_SOAR_WORKER_HEARTBEAT_TIMEOUT_SECONDS", "15"))
 
 
 def allowed_origins() -> list[str]:

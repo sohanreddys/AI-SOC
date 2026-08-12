@@ -20,12 +20,28 @@ frontend) needs to know whether it's showing a genuinely LLM-authored
 narrative or a deterministic templated one, the same "never claim an
 LLM wrote something a template actually generated" posture
 `AlertExplanation.llm_generated`'s own docstring states.
+
+Design decision — `client.messages.create()` is called with an explicit,
+bounded `timeout`, not the Anthropic SDK's own default: this was the
+real root cause behind `GET /api/explain/{alertId}` intermittently
+returning 503 with nothing else visibly wrong. Without an explicit
+timeout here, a slow Claude response could run well past
+`soc-dashboard-api`'s 30s proxy timeout (see that service's
+`app/main.py`), which would then see a read-timeout and report the
+whole route as "unreachable" -- a request that was never actually
+broken, just slower than the caller was willing to wait, with the two
+timeout budgets never having been coordinated. `LLM_TIMEOUT_SECONDS` is
+kept comfortably under that 30s budget so this call is always the one
+to give up first, in a way this module already handles cleanly (falling
+back to the template), rather than the proxy giving up on the whole
+request from the outside.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 
 from .models import (
@@ -40,9 +56,17 @@ logger = logging.getLogger("explainable_ai.llm_explainer")
 
 DEFAULT_MODEL = "claude-opus-4-8"
 
+# Well under soc-dashboard-api's 30s proxy timeout (app/main.py) --
+# leaves headroom for SHAP/feature-importance/decision-path compute and
+# serialization that happens before and after this call in the same
+# request. See this module's own docstring for why an explicit timeout
+# here matters at all.
+LLM_TIMEOUT_SECONDS = 12.0
+
 
 @dataclass(slots=True)
 class SummaryContext:
+    detection_id: str
     trigger_reason: str
     category: str
     severity: str
@@ -98,6 +122,7 @@ class LLMExplainer:
         import anthropic
 
         prompt = _build_prompt(ctx)
+        started_at = time.monotonic()
         try:
             response = client.messages.create(
                 model=self.model,
@@ -110,19 +135,39 @@ class LLMExplainer:
                     "Each summary should be 2-4 sentences. Do not invent facts not present in the input."
                 ),
                 messages=[{"role": "user", "content": prompt}],
+                timeout=LLM_TIMEOUT_SECONDS,
             )
             text = "".join(block.text for block in response.content if hasattr(block, "text"))
             if "---" not in text:
+                logger.warning(
+                    "Claude response for detection_id=%s missing the '---' separator -- falling back to template",
+                    ctx.detection_id,
+                )
                 return None
             analyst_part, executive_part = text.split("---", 1)
+            logger.info(
+                "generated LLM summaries for detection_id=%s in %.2fs", ctx.detection_id, time.monotonic() - started_at,
+            )
             return GeneratedSummaries(
                 analyst_summary=analyst_part.strip(), executive_summary=executive_part.strip(), llm_generated=True,
             )
+        except anthropic.APITimeoutError:
+            logger.warning(
+                "Claude call for detection_id=%s exceeded %.0fs -- falling back to template summaries",
+                ctx.detection_id, LLM_TIMEOUT_SECONDS,
+            )
+            return None
         except anthropic.APIError:
-            logger.warning("Claude call failed -- falling back to template summaries", exc_info=True)
+            logger.warning(
+                "Claude call failed for detection_id=%s -- falling back to template summaries",
+                ctx.detection_id, exc_info=True,
+            )
             return None
         except Exception:
-            logger.exception("unexpected error generating LLM summaries -- falling back to template")
+            logger.exception(
+                "unexpected error generating LLM summaries for detection_id=%s -- falling back to template",
+                ctx.detection_id,
+            )
             return None
 
     @staticmethod

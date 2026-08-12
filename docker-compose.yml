@@ -213,6 +213,23 @@ services:
   threat-detection-engine:
     <<: *python_service_defaults
     build: ./services/threat-detection-engine
+    environment:
+      # File 14 -- off by default, matching soar-engine's own File 13
+      # convention (and this project's "optional infra degrades
+      # gracefully" pattern generally). detections.jsonl (already
+      # written unconditionally via the volume-mounted /data/logs) stays
+      # the primary, always-on output regardless of this setting -- see
+      # detection/kafka_publisher.py's module docstring. Not added to
+      # `depends_on` below: the `kafka` service is itself opt-in
+      # (profiles: [streaming]), and forcing this service to depend on
+      # it would break the default, non-streaming `docker compose up`
+      # path. Same AISOC_KAFKA_BOOTSTRAP_SERVERS/AISOC_KAFKA_TOPIC
+      # variable names soar-engine's own block already uses -- one
+      # shared value per variable across both services, not a second,
+      # producer-specific name.
+      AISOC_KAFKA_ENABLED: ${AISOC_KAFKA_ENABLED:-false}
+      AISOC_KAFKA_BOOTSTRAP_SERVERS: ${AISOC_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      AISOC_KAFKA_TOPIC: ${AISOC_KAFKA_TOPIC:-aisoc.detections.events}
     depends_on: [log-normalization-engine]
 
   ai-engine:
@@ -320,6 +337,23 @@ services:
       AISOC_SOAR_READ_RATE_LIMIT: ${AISOC_SOAR_READ_RATE_LIMIT:-120/60}
       AISOC_SOAR_WRITE_RATE_LIMIT: ${AISOC_SOAR_WRITE_RATE_LIMIT:-30/60}
       AISOC_SOAR_APPROVAL_RATE_LIMIT: ${AISOC_SOAR_APPROVAL_RATE_LIMIT:-20/60}
+      # File 13 -- off by default: TriggerWorker keeps tailing
+      # detections.jsonl (AISOC_SOAR_DETECTIONS_PATH above) unless this is
+      # explicitly turned on. Not added to `depends_on` below -- the
+      # `kafka` service is itself opt-in (profiles: [streaming]), and
+      # forcing soar-engine to depend on it would break the default,
+      # non-streaming `docker compose up` path. Inspection found nothing
+      # in this repo currently publishes to AISOC_KAFKA_TOPIC in
+      # production (see soar_engine/detection_source.py's own docstring),
+      # so this is wired and ready, not yet operationally meaningful --
+      # enable manually (`--profile streaming` and this flag) once a real
+      # producer exists.
+      AISOC_KAFKA_ENABLED: ${AISOC_KAFKA_ENABLED:-false}
+      # Same variable name kafka-streaming-layer/streaming_sdk/config.py
+      # already uses -- reused verbatim (see detection_source.py).
+      AISOC_KAFKA_BOOTSTRAP_SERVERS: ${AISOC_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      AISOC_KAFKA_TOPIC: ${AISOC_KAFKA_TOPIC:-aisoc.detections.events}
+      AISOC_KAFKA_CONSUMER_GROUP: ${AISOC_KAFKA_CONSUMER_GROUP:-soar-engine}
     depends_on:
       threat-detection-engine:
         condition: service_started

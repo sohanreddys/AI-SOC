@@ -81,6 +81,7 @@ class ExplanationEngine:
         self._model_cache: dict[str, Any] = {}
 
     def explain(self, detection: dict[str, Any], normalized_event: dict[str, Any] | None) -> AlertExplanation:
+        started_at = time.monotonic()
         detection_id = detection.get("detection_id", "")
         rule_id = detection.get("rule_id", "")
         title = detection.get("title", "")
@@ -105,7 +106,7 @@ class ExplanationEngine:
 
         # --- classical-model explanation: SHAP, feature importance, decision path ---
         if normalized_event is not None:
-            self._add_model_explanation(explanation, normalized_event, category)
+            self._add_model_explanation(explanation, normalized_event, category, detection_id)
         else:
             explanation.warnings.append("original normalized event not found -- SHAP/feature-importance/decision-path unavailable")
 
@@ -120,6 +121,7 @@ class ExplanationEngine:
         # --- LLM (or template) analyst + executive summaries ---
         summaries = self.llm_explainer.generate(
             SummaryContext(
+                detection_id=detection_id,
                 trigger_reason=explanation.trigger_reason, category=category, severity=severity, host=host,
                 top_features=explanation.feature_contributions[:5], historical_comparisons=explanation.historical_comparisons,
                 behavioral_deviation_summary=explanation.behavioral_deviation_summary,
@@ -131,9 +133,33 @@ class ExplanationEngine:
         explanation.executive_summary = summaries.executive_summary
         explanation.llm_generated = summaries.llm_generated
 
+        logger.info(
+            "explanation for detection_id=%s completed in %.2fs (llm_generated=%s, warnings=%d)",
+            detection_id, time.monotonic() - started_at, summaries.llm_generated, len(explanation.warnings),
+        )
         return explanation
 
-    def _add_model_explanation(self, explanation: AlertExplanation, normalized_event: dict[str, Any], category: str) -> None:
+    def _add_model_explanation(
+        self, explanation: AlertExplanation, normalized_event: dict[str, Any], category: str, detection_id: str,
+    ) -> None:
+        """Every step here (feature extraction, SHAP, decision-path) can
+        raise on a malformed event or a corrupted/incompatible model
+        artifact -- unlike `_add_historical_comparison`'s per-feature
+        try/except, this section was previously unguarded, so any one of
+        those failures propagated all the way up through `explain()` to
+        `main.py`'s route with no handler. Same degrade-honestly
+        contract as everywhere else in this engine: a failure here costs
+        this one section of the explanation (a `warnings` entry), never
+        the whole request."""
+        try:
+            self._compute_model_explanation(explanation, normalized_event, category)
+        except Exception:
+            logger.exception("model explanation failed for detection_id=%s category=%s", detection_id, category)
+            explanation.warnings.append(
+                "classical-model explanation failed unexpectedly -- SHAP/feature-importance/decision-path unavailable"
+            )
+
+    def _compute_model_explanation(self, explanation: AlertExplanation, normalized_event: dict[str, Any], category: str) -> None:
         loaded = self._first_available_model()
         if loaded is None:
             explanation.warnings.append("no trained model artifact available -- SHAP/feature-importance/decision-path unavailable")

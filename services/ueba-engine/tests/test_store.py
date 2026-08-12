@@ -43,6 +43,45 @@ def test_baselines_scoped_per_entity(tmp_path):
     store.close()
 
 
+def test_save_relationship_creates_one_edge(tmp_path):
+    store = _store(tmp_path)
+    store.save_relationship(EntityType.USER, "alice", EntityType.HOST, "wksta-1", seen_at=100.0)
+    graph = store.entity_graph()
+    assert len(graph) == 1
+    assert graph[0]["co_occurrence_count"] == 1
+    store.close()
+
+
+def test_save_relationship_is_order_independent(tmp_path):
+    store = _store(tmp_path)
+    store.save_relationship(EntityType.USER, "alice", EntityType.HOST, "wksta-1", seen_at=100.0)
+    store.save_relationship(EntityType.HOST, "wksta-1", EntityType.USER, "alice", seen_at=200.0)
+    graph = store.entity_graph()
+    # both calls describe the same real-world pair -- must collapse to one row, weight 2
+    assert len(graph) == 1
+    assert graph[0]["co_occurrence_count"] == 2
+    assert graph[0]["last_seen"] == 200.0
+    store.close()
+
+
+def test_entity_graph_filters_by_since(tmp_path):
+    store = _store(tmp_path)
+    store.save_relationship(EntityType.USER, "alice", EntityType.HOST, "old-host", seen_at=100.0)
+    store.save_relationship(EntityType.USER, "alice", EntityType.HOST, "new-host", seen_at=900.0)
+    recent = store.entity_graph(since=500.0)
+    assert len(recent) == 1
+    assert recent[0]["entity_id_b"] == "new-host" or recent[0]["entity_id_a"] == "new-host"
+    store.close()
+
+
+def test_entity_graph_respects_limit(tmp_path):
+    store = _store(tmp_path)
+    for i in range(5):
+        store.save_relationship(EntityType.USER, "alice", EntityType.HOST, f"host-{i}", seen_at=float(i))
+    assert len(store.entity_graph(limit=2)) == 2
+    store.close()
+
+
 def _sample_score(entity_id="bob", total_score=72.5, scored_at=2000.0, with_finding=True) -> EntityScore:
     findings = ()
     if with_finding:

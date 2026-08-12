@@ -100,6 +100,17 @@ class RateLimitResult:
     # "disabled" (AISOC_SOAR_RATE_LIMIT_ENABLED=false), or "unavailable"
     # (Redis required for this category and it's down -- fail-closed).
     backend: str
+    # True only for the exact request whose count first exceeded the
+    # limit (i.e. this count == limit + 1) -- every later request in the
+    # same window that's still blocked reports False here. Phase 3 File 9
+    # uses this to audit a rate-limit event exactly once per "this
+    # identity just became blocked," not once per rejected request --
+    # auditing every rejection would let an attacker who never even
+    # needs a valid credential (the AUTH category) flood the audit log
+    # for free simply by continuing to send requests after they're
+    # already blocked. Always False for "disabled"/"unavailable" results,
+    # which have no real count to compare against a limit.
+    just_exceeded: bool = False
 
 
 def _key(category: RateLimitCategory, identity: str) -> str:
@@ -223,23 +234,25 @@ class RateLimiter:
         # AUTH always has a local fallback, never fail-closed -- see module docstring.
         return self._peek_local(key, policy)
 
-    def record_failed_auth(self, identity: str) -> None:
+    def record_failed_auth(self, identity: str) -> RateLimitResult:
         """Atomically increments the AUTH-attempt counter. Call ONLY when
         a presented credential actually failed validation -- a normal,
         successfully-authenticated caller's traffic must never touch
         this budget (it is a brute-force guard, not a ceiling on all
-        traffic; see module docstring)."""
+        traffic; see module docstring). Returns the RateLimitResult so
+        callers (auth.py, Phase 3 File 9) can check `.just_exceeded` and
+        audit the moment this identity first became blocked -- exactly
+        once, not once per subsequent already-blocked request."""
         policy = self._policies[RateLimitCategory.AUTH]
         if not self._enabled:
-            return
+            return RateLimitResult(allowed=True, limit=policy.limit, remaining=policy.limit, reset_seconds=0, backend="disabled")
         key = _key(RateLimitCategory.AUTH, identity)
         if self._redis is not None:
             try:
-                self._hit_redis(key, policy)
-                return
+                return self._hit_redis(key, policy)
             except Exception:
                 logger.warning("redis auth-failure recording failed — degrading to local fallback", exc_info=True)
-        self._hit_local(key, policy)
+        return self._hit_local(key, policy)
 
     # -- Redis backend -----------------------------------------------------
 
@@ -251,7 +264,7 @@ class RateLimiter:
         reset_seconds = self._redis_ttl_or_default(key, policy.window_seconds)
         return RateLimitResult(
             allowed=count <= policy.limit, limit=policy.limit, remaining=max(policy.limit - count, 0),
-            reset_seconds=reset_seconds, backend="redis",
+            reset_seconds=reset_seconds, backend="redis", just_exceeded=count == policy.limit + 1,
         )
 
     def _peek_redis(self, key: str, policy: RateLimitPolicy) -> RateLimitResult:
@@ -297,6 +310,7 @@ class RateLimiter:
         return RateLimitResult(
             allowed=count <= policy.limit, limit=policy.limit, remaining=max(policy.limit - count, 0),
             reset_seconds=max(int(policy.window_seconds - (now - window_start)), 0), backend="local",
+            just_exceeded=count == policy.limit + 1,
         )
 
     def _evict_if_over_capacity_locked(self) -> None:

@@ -14,6 +14,7 @@ window.
 
 from __future__ import annotations
 
+import itertools
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -64,12 +65,27 @@ class UEBAEngine:
         one."""
         resolved_now = now if now is not None else (event_epoch(event) or time.time())
         event_id = str(event.get("event_id", ""))
+        contributions = extract_contributions(event)
+        self._record_relationships(contributions, resolved_now)
         scores: list[EntityScore] = []
-        for contribution in extract_contributions(event):
+        for contribution in contributions:
             closed = self._aggregators[contribution.entity_type].observe(contribution, resolved_now, event_id)
             if closed is not None:
                 scores.append(self._score_and_persist(closed.entity_type, closed.entity_id, closed.features))
         return scores
+
+    def _record_relationships(self, contributions: list, seen_at: float) -> None:
+        """One event's contributions name every entity that event touched
+        at once (a `process_start` names the acting HOST, USER, PROCESS,
+        APPLICATION, and DEVICE together) -- real, direct co-occurrence
+        evidence for the entity graph, persisted immediately rather than
+        waiting for a window to close (a relationship is a fact about
+        this one event, not something that needs aggregating first)."""
+        entities = {(c.entity_type, c.entity_id) for c in contributions}
+        if len(entities) < 2:
+            return
+        for (type_a, id_a), (type_b, id_b) in itertools.combinations(sorted(entities), 2):
+            self.store.save_relationship(type_a, id_a, type_b, id_b, seen_at=seen_at)
 
     def flush(self) -> list[EntityScore]:
         """Force-closes every open window across every entity type --

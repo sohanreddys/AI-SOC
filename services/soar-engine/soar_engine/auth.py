@@ -101,6 +101,41 @@ def _client_peer(request: Request) -> str:
     return request.client.host if request.client is not None else "unknown"
 
 
+def _resource_ids_from_path(request: Request) -> dict[str, str | None]:
+    # Route param names (run_id/step_execution_id/playbook_id) match
+    # AuditEntry's own dedicated columns exactly -- see service.py's
+    # route definitions -- so this is a direct lookup, not a parser.
+    # Phase 3 File 9: lets a denial/rate-limit audit event say WHICH
+    # run/step/playbook was involved whenever the route's own path
+    # names one, not just "some request was denied."
+    params = request.path_params
+    return {"run_id": params.get("run_id"), "step_execution_id": params.get("step_execution_id"), "playbook_id": params.get("playbook_id")}
+
+
+def _append_audit_safe(
+    request: Request, *, event_type: str, actor: str, detail: dict | None = None,
+    run_id: str | None = None, step_execution_id: str | None = None, playbook_id: str | None = None,
+) -> None:
+    """Shared, best-effort audit write for this module's authentication/
+    authorization/rate-limit events (Phase 3 File 9) -- mirrors the
+    established "never let audit-writing turn a clean security decision
+    into a 500" pattern _record_denial already used (File 3). `detail`
+    is redacted at the store's own write boundary (store.append_audit),
+    not here -- one centralized sanitizer, not one per call site."""
+    store = getattr(request.app.state, "store", None)
+    if store is None:
+        return
+    try:
+        from .models import AuditEntry
+
+        store.append_audit(AuditEntry(
+            event_type=event_type, actor=actor, detail=detail or {},
+            run_id=run_id, step_execution_id=step_execution_id, playbook_id=playbook_id,
+        ))
+    except Exception:
+        logger.exception("failed to record %s audit event — continuing", event_type)
+
+
 def _raise_rate_limited(result: RateLimitResult) -> None:
     # "unavailable" = Redis required for this category and is down --
     # fail-closed (see rate_limit.py's module docstring) -- distinct
@@ -244,6 +279,18 @@ def _authenticate_role(request: Request) -> Role | None:
     (`record_failed_auth`) -- a normal, successfully-authenticated
     caller's traffic never touches it. See rate_limit.py's module
     docstring for why this is deliberately NOT a ceiling on all traffic.
+
+    File 9 -- audits every outcome: `authentication_success` (actor is
+    the resolved role, never a client-supplied field), `authentication_
+    failure` (actor is "anonymous" -- there is no established identity
+    for a failed attempt, only a network-level peer, which goes in
+    `detail`, never as `actor`), and `authentication_rate_limited`
+    exactly once per identity that crosses the threshold -- never once
+    per rejected request after that, which would let an attacker flood
+    the audit log for free (see the `result.remaining == 0` comment
+    below for exactly how that single crossing is detected for this
+    peek-then-record pattern specifically). Never logs the presented
+    token/credential itself in any of these.
     """
     configured = _configured_role_tokens()
     if not configured:
@@ -261,10 +308,34 @@ def _authenticate_role(request: Request) -> Role | None:
     if scheme.lower() == "bearer":
         for role, token in configured.items():
             if _matches(candidate, token):
+                _append_audit_safe(
+                    request, event_type="authentication_success", actor=f"role:{role.value}",
+                    detail={"method": request.method, "path": request.url.path},
+                )
                 return role
 
+    _append_audit_safe(
+        request, event_type="authentication_failure", actor="anonymous",
+        detail={"peer": peer, "method": request.method, "path": request.url.path},
+    )
     if limiter is not None:
-        limiter.record_failed_auth(peer)
+        result = limiter.record_failed_auth(peer)
+        # NOT result.just_exceeded (that's count == limit + 1, correct
+        # for hit()'s always-increments-even-when-blocked semantics --
+        # see require_permission below). This call site is different:
+        # peek_auth_blocked() above blocks BEFORE record_failed_auth
+        # ever runs again once the count reaches the limit, so the
+        # count can never actually reach limit + 1 here -- it saturates
+        # at exactly `limit` and every later peek sees the same value.
+        # `remaining == 0` is the one call where that saturation first
+        # happens (count just reached `limit`), which is exactly once
+        # per window for this identity -- the correct crossing signal
+        # for a peek-then-conditionally-record pattern.
+        if result.remaining == 0:
+            _append_audit_safe(
+                request, event_type="authentication_rate_limited", actor="anonymous",
+                detail={"peer": peer, "category": RateLimitCategory.AUTH.value, "reason": "authentication attempt budget exceeded"},
+            )
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid or missing bearer token")
 
 
@@ -273,20 +344,23 @@ def _record_denial(request: Request, *, role: Role, permission: Permission) -> N
     turn a clean denial into a 500, so failures here are logged and
     swallowed, not raised. Reuses SOARStore.append_audit (store.py),
     the exact same sink engine.py writes run/step/approval events to —
-    one audit_log table, not a second parallel one for this concern."""
-    store = getattr(request.app.state, "store", None)
-    if store is None:
-        return
-    try:
-        from .models import AuditEntry
+    one audit_log table, not a second parallel one for this concern.
 
-        store.append_audit(AuditEntry(
-            event_type="authorization_denied",
-            actor=f"role:{role.value}",
-            detail={"method": request.method, "path": request.url.path, "required_permission": permission.value},
-        ))
-    except Exception:
-        logger.exception("failed to record authorization-denial audit event — continuing to deny the request")
+    File 9 -- strengthened over File 3's original version: now also
+    records the specific run/step/playbook ID from the route's own path
+    params when the denied route names one (e.g. a 403 on
+    POST /runs/{run_id}/rollback now says which run), and an explicit
+    human-readable `reason` rather than leaving it implicit in
+    `required_permission` alone."""
+    ids = _resource_ids_from_path(request)
+    _append_audit_safe(
+        request, event_type="authorization_denied", actor=f"role:{role.value}",
+        detail={
+            "method": request.method, "path": request.url.path, "required_permission": permission.value,
+            "reason": f"role '{role.value}' lacks permission '{permission.value}'",
+        },
+        **ids,
+    )
 
 
 # File 7 -- which rate-limit bucket each RBAC permission counts against.
@@ -334,6 +408,20 @@ def require_permission(permission: Permission):
             category = _RATE_LIMIT_CATEGORY_FOR_PERMISSION[permission]
             result = limiter.hit(category, principal_from_role(role))
             if not result.allowed:
+                # File 9: audited exactly once per identity that crosses
+                # the threshold (just_exceeded), never once per rejected
+                # request after that -- same amplification concern as
+                # authentication_rate_limited above. The "unavailable"
+                # (Redis down, fail-closed) case is deliberately not
+                # audited here -- not one of the two rate-limit event
+                # types this file's taxonomy calls for.
+                if result.just_exceeded:
+                    ids = _resource_ids_from_path(request)
+                    _append_audit_safe(
+                        request, event_type="authorization_rate_limited", actor=f"role:{role.value}",
+                        detail={"category": category.value, "permission": permission.value, "path": request.url.path, "reason": "rate limit exceeded"},
+                        **ids,
+                    )
                 _raise_rate_limited(result)
 
         request.state.soar_role = role
@@ -349,6 +437,12 @@ def require_permission(permission: Permission):
 # a human approver can never accidentally (or deliberately) be treated
 # as having "requested" an automated run.
 SYSTEM_TRIGGER_WORKER_PRINCIPAL = "system:trigger-worker"
+
+# Same `system:*` identity namespace, for the startup sample-playbook
+# seeder (bootstrap.py, Phase 3 File 11) -- a bootstrap-created playbook
+# must never look like a human administrator authored it (checked via
+# playbook_versions.author / the resulting audit entry's actor).
+SYSTEM_SOAR_BOOTSTRAP_PRINCIPAL = "system:soar-bootstrap"
 
 
 def principal_from_role(role: Role) -> str:

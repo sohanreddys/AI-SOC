@@ -71,6 +71,27 @@ def test_explain_unknown_detection_returns_404(api_client):
     assert response.status_code == 404
 
 
+def test_explain_never_leaks_a_stack_trace_on_unexpected_failure(api_client, monkeypatch):
+    # forces a failure somewhere ExplanationEngine.explain() itself
+    # doesn't already guard, to prove the route's own try/except (and
+    # the module-level exception handler as backstop) both hold.
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated internal failure: /data/models/threat_classifier.joblib is corrupted")
+
+    from explainable_ai.main import app
+
+    monkeypatch.setattr(app.state.engine, "explain", _boom)
+
+    response = api_client.get("/explain/det-123")
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body == {"detail": "internal error while generating explanation"}
+    assert "joblib" not in json.dumps(body)
+    assert "RuntimeError" not in json.dumps(body)
+    assert "Traceback" not in json.dumps(body)
+
+
 def test_explain_missing_feature_store_still_returns_200(tmp_path, trained_models_dir, monkeypatch):
     logs_dir = tmp_path / "logs"
     detection = {

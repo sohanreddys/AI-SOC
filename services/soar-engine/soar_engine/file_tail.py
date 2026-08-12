@@ -15,9 +15,9 @@ follow-up, not something to fold silently into this phase's diff.
 from __future__ import annotations
 
 import os
-import time
+import threading
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 
 class FileTailer:
@@ -59,13 +59,33 @@ class FileTailer:
         if size < pos:
             self._fh.seek(0)
 
-    def lines(self, stop_check) -> Iterator[str]:
+    def lines(self, stop_event: threading.Event, on_poll: Callable[[], None] | None = None) -> Iterator[str]:
+        # on_poll (soar-engine File 10): called once per outer-loop
+        # iteration, whether or not a line was found -- this is the
+        # actual "the tail loop is alive and iterating" signal a caller
+        # needs for liveness/heartbeat purposes. Placed before every
+        # other branch (including the file-doesn't-exist-yet wait) so it
+        # fires at a steady ~poll_interval cadence in every state, not
+        # only once a line has ever been read.
+        #
+        # stop_event.wait(poll_interval) (soar-engine File 10, replacing
+        # a plain time.sleep(poll_interval)): a bare sleep can't be woken
+        # early by the caller setting the event, so a shutdown request
+        # arriving right after a wait started here) waited out the full
+        # poll_interval before ever being noticed -- harmless as long as
+        # nobody was watching, but worker.py's stop() now joins this
+        # thread before returning (needed so the caller can safely close
+        # the shared SOARStore connection right after stop() -- see that
+        # method's own docstring), so every uninterruptible sleep here
+        # became real, directly-felt shutdown latency. Event.wait()
+        # returns as soon as the event is set, not after the timeout.
         while True:
+            if on_poll is not None:
+                on_poll()
             if self._fh is None:
                 if not self.path.exists():
-                    if stop_check():
+                    if stop_event.wait(self.poll_interval):
                         return
-                    time.sleep(self.poll_interval)
                     continue
                 self._open()
             pos = self._fh.tell()
@@ -75,7 +95,8 @@ class FileTailer:
                 continue
             if line:
                 self._fh.seek(pos)
-            if stop_check():
+            if stop_event.is_set():
                 return
             self._reopen_if_rotated()
-            time.sleep(self.poll_interval)
+            if stop_event.wait(self.poll_interval):
+                return

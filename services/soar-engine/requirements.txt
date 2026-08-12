@@ -3,6 +3,11 @@ uvicorn[standard]>=0.27,<1
 httpx>=0.27,<1
 pyyaml>=6.0,<7
 redis>=5.0,<6
+# File 13 -- only ever imported when AISOC_KAFKA_ENABLED=true
+# (detection_source.py's KafkaDetectionSource lazy-imports confluent_kafka
+# itself); same client library kafka-streaming-layer's own requirements.txt
+# already pins, reused rather than picking a second one (kafka-python/aiokafka).
+confluent-kafka>=2.5,<3
 
 # dev/test only
 pytest>=8.0,<9

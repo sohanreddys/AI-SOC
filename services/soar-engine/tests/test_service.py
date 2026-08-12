@@ -134,13 +134,24 @@ steps:
     with open(detections_file, "a") as f:
         f.write(json.dumps({"detection_id": "det-auto-1", "category": "malware_behavior", "severity": "high", "host": "wksta-3"}) + "\n")
 
+    # File 16: poll until the run reaches a TERMINAL status, not just
+    # until the row exists. create_run() commits the row (status
+    # "running") before advance_run() has executed a single step --
+    # a poll that breaks on "any row" rather than "a finished row" races
+    # the engine's own step-execution/audit-write work and intermittently
+    # observed "running" here even though the run always genuinely
+    # completes moments later (confirmed via 20+ isolated + full-suite
+    # reproductions: len(runs)==1 and trigger_detection_id always matched,
+    # only ever the status assertion failed, with status=="running" every
+    # time) -- a test timing assumption, not a production defect.
+    _TERMINAL_STATUSES = {"completed", "failed", "rejected"}
     deadline = time.time() + 5
     runs = []
     while time.time() < deadline:
         runs = client.get("/runs", params={"playbook_id": "pb-auto-trigger"}).json()
-        if runs:
+        if runs and runs[0]["status"] in _TERMINAL_STATUSES:
             break
-        time.sleep(0.3)
+        time.sleep(0.1)
 
     assert len(runs) == 1
     assert runs[0]["trigger_detection_id"] == "det-auto-1"
