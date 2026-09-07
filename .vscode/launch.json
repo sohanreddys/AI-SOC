@@ -1,0 +1,158 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "log-collection-engine",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/agents/log-collection-engine/.venv/bin/python",
+      "module": "engine.main",
+      "args": ["--config", "config/collectors.yaml"],
+      "cwd": "${workspaceFolder}/agents/log-collection-engine",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "VIRTUAL_ENV": "${workspaceFolder}/agents/log-collection-engine/.venv",
+        "PATH": "${workspaceFolder}/agents/log-collection-engine/.venv/bin:${env:PATH}"
+      }
+    },
+    {
+      "name": "log-normalization-engine (follow)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/services/log-normalization-engine/.venv/bin/python",
+      "program": "${workspaceFolder}/services/log-normalization-engine/main.py",
+      "args": ["--mode", "follow"],
+      "cwd": "${workspaceFolder}/services/log-normalization-engine",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "VIRTUAL_ENV": "${workspaceFolder}/services/log-normalization-engine/.venv",
+        "PATH": "${workspaceFolder}/services/log-normalization-engine/.venv/bin:${env:PATH}"
+      }
+    },
+    {
+      "name": "threat-detection-engine (follow)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/services/threat-detection-engine/.venv/bin/python",
+      "program": "${workspaceFolder}/services/threat-detection-engine/main.py",
+      "args": ["--mode", "follow"],
+      "cwd": "${workspaceFolder}/services/threat-detection-engine",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "VIRTUAL_ENV": "${workspaceFolder}/services/threat-detection-engine/.venv",
+        "PATH": "${workspaceFolder}/services/threat-detection-engine/.venv/bin:${env:PATH}"
+      }
+    },
+    {
+      "name": "ai-engine (follow)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/services/ai-engine/.venv/bin/python",
+      "program": "${workspaceFolder}/services/ai-engine/main.py",
+      "args": ["run", "--mode", "follow"],
+      "cwd": "${workspaceFolder}/services/ai-engine",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "VIRTUAL_ENV": "${workspaceFolder}/services/ai-engine/.venv",
+        "PATH": "${workspaceFolder}/services/ai-engine/.venv/bin:${env:PATH}"
+      }
+    },
+    {
+      "name": "llm-security-analyst (analyze once)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/services/llm-security-analyst/.venv/bin/python",
+      "program": "${workspaceFolder}/services/llm-security-analyst/main.py",
+      "args": [
+        "analyze",
+        "--events", "../../logs/normalized/normalized_events.jsonl",
+        "--detections", "../../logs/detections/detections.jsonl",
+        "--output-dir", "../../logs/analyst_reports",
+        "--provider", "chain"
+      ],
+      "cwd": "${workspaceFolder}/services/llm-security-analyst",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "VIRTUAL_ENV": "${workspaceFolder}/services/llm-security-analyst/.venv",
+        "PATH": "${workspaceFolder}/services/llm-security-analyst/.venv/bin:${env:PATH}"
+      }
+    },
+    {
+      "name": "soar-engine (uvicorn :8010)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/services/soar-engine/.venv/bin/python",
+      "module": "uvicorn",
+      "args": ["soar_engine.service:app", "--host", "127.0.0.1", "--port", "8010"],
+      "cwd": "${workspaceFolder}/services/soar-engine",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "VIRTUAL_ENV": "${workspaceFolder}/services/soar-engine/.venv",
+        "PATH": "${workspaceFolder}/services/soar-engine/.venv/bin:${env:PATH}",
+        // .env (repo root, auto-loaded by the debugger) sets AISOC_REDIS_URL to
+        // the Docker-only "redis" hostname -- harmless when actually unreachable
+        // (soar_engine/rate_limit.py's `if not redis_url:` degrades to a local,
+        // non-distributed limiter), but it was resolving and then failing to
+        // connect, printing a full traceback on every startup. Blanking it here
+        // makes AISOC_REDIS_URL genuinely unset for this local, non-Docker run.
+        "AISOC_REDIS_URL": ""
+      }
+    },
+    {
+      "name": "soc-dashboard-api (uvicorn :8000)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/services/soc-dashboard-api/.venv/bin/python",
+      "module": "uvicorn",
+      "args": ["app.main:app", "--host", "127.0.0.1", "--port", "8000"],
+      "cwd": "${workspaceFolder}/services/soc-dashboard-api",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "env": {
+        "VIRTUAL_ENV": "${workspaceFolder}/services/soc-dashboard-api/.venv",
+        "PATH": "${workspaceFolder}/services/soc-dashboard-api/.venv/bin:${env:PATH}",
+        // Same Docker-only AISOC_REDIS_URL issue as soar-engine above -- see
+        // app/live_notifier.py's `if not self._redis_url:` for the graceful
+        // local-only fallback this restores.
+        "AISOC_REDIS_URL": "",
+        // .env's AISOC_API_TOKEN is real (meant for docker-compose, which
+        // bakes the matching VITE_API_TOKEN into the frontend at image build
+        // time). The frontend's own local-dev config
+        // (services/soc-dashboard/.env.development, what `npm run dev`
+        // actually loads) never sets VITE_API_TOKEN, so with the real
+        // AISOC_API_TOKEN enforced here every request from `npm run dev`
+        // got 401'd -- app/auth.py's `_configured_token()` treats "" the
+        // same as unset, restoring local dev's original open-auth design.
+        "AISOC_API_TOKEN": ""
+      }
+    },
+    {
+      "name": "soc-dashboard (vite :5173)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "npm run dev",
+      "cwd": "${workspaceFolder}/services/soc-dashboard"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Full pipeline + dashboard",
+      "configurations": [
+        "log-collection-engine",
+        "log-normalization-engine (follow)",
+        "threat-detection-engine (follow)",
+        "ai-engine (follow)",
+        "soar-engine (uvicorn :8010)",
+        "soc-dashboard-api (uvicorn :8000)",
+        "soc-dashboard (vite :5173)"
+      ],
+      "stopAll": true
+    }
+  ]
+}

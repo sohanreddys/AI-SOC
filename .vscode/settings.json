@@ -1,0 +1,10 @@
+{
+  // Each service under services/ and agents/ has its own .venv with its own
+  // dependencies; there's no single "workspace interpreter" that's correct
+  // for all of them. Auto-activating whichever interpreter happens to be
+  // selected in the status bar was polluting every new integrated terminal
+  // (Python and Node alike) with an unrelated venv. launch.json already
+  // pins the correct interpreter (and PATH/VIRTUAL_ENV) per debug config,
+  // so this is off rather than fighting it.
+  "python.terminal.activateEnvironment": false
+}

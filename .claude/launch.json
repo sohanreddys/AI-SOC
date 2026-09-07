@@ -12,6 +12,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["--prefix", "/Users/sohan/AISOC/services/soc-dashboard", "run", "dev"],
       "port": 5173
+    },
+    {
+      "name": "soar-engine",
+      "runtimeExecutable": "/Users/sohan/AISOC/services/soar-engine/.venv/bin/uvicorn",
+      "runtimeArgs": ["soar_engine.service:app", "--app-dir", "/Users/sohan/AISOC/services/soar-engine", "--host", "127.0.0.1", "--port", "8010"],
+      "port": 8010
     }
   ]
 }
