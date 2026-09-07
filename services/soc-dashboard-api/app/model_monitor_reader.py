@@ -84,10 +84,23 @@ class ModelMonitorReader:
         if conn is None:
             return []
         try:
+            # avg_latency_ms is a correlated subquery, not a stored
+            # snapshot column: model-monitor's own `MetricSnapshot`
+            # dataclass deliberately keeps latency out of the persisted
+            # snapshot (see model_monitor/store.py's get_average_latency_ms,
+            # a separate query), so this recomputes it here over the exact
+            # same [window_start, window_end) each snapshot already
+            # describes, from the same predictions rows that fed the
+            # snapshot's precision/recall/f1 -- NULL (not 0) when nothing
+            # in that window had a measured latency.
             cur = conn.execute(
-                "SELECT window_start, window_end, n_samples, precision, recall, f1, roc_auc, "
-                "false_positive_rate, false_negative_rate, computed_at FROM metric_snapshots "
-                "WHERE model_name = ? AND version = ? ORDER BY computed_at DESC LIMIT ?",
+                "SELECT ms.window_start, ms.window_end, ms.n_samples, ms.precision, ms.recall, ms.f1, ms.roc_auc, "
+                "ms.false_positive_rate, ms.false_negative_rate, ms.computed_at, "
+                "(SELECT AVG(p.latency_ms) FROM predictions p WHERE p.model_name = ms.model_name "
+                " AND p.version = ms.version AND p.timestamp >= ms.window_start AND p.timestamp < ms.window_end "
+                " AND p.latency_ms IS NOT NULL) AS avg_latency_ms "
+                "FROM metric_snapshots ms WHERE ms.model_name = ? AND ms.version = ? "
+                "ORDER BY ms.computed_at DESC LIMIT ?",
                 (model_name, version, limit),
             )
             return [dict(row) for row in cur.fetchall()]

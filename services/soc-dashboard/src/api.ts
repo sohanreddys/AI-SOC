@@ -31,6 +31,7 @@ import type {
   SystemHealthResponse,
   TimeseriesPoint,
   TopAttacker,
+  UEBAEntityGraph,
   UEBAFindingInfo,
 } from "./types";
 
@@ -146,6 +147,9 @@ export const api = {
     getJSON<UEBAFindingInfo[]>(
       `/api/ueba/findings${query({ entity_type: entityType, entity_id: entityId, limit })}`,
     ),
+
+  uebaGraph: (windowHours = 168, limit = 300) =>
+    getJSON<UEBAEntityGraph>(`/api/ueba/graph${query({ window_hours: windowHours, limit })}`),
 
   soarPlaybooks: (status?: "enabled" | "disabled") =>
     getJSON<SoarPlaybookSummary[]>(`/api/soar/playbooks${query({ status })}`),

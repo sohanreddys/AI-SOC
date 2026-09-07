@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS predictions (
     features TEXT NOT NULL,
     true_label TEXT,
     timestamp REAL NOT NULL,
-    labeled_at REAL
+    labeled_at REAL,
+    latency_ms REAL
 );
 CREATE INDEX IF NOT EXISTS idx_predictions_lookup ON predictions (model_name, version, stage, timestamp);
 
@@ -83,12 +84,12 @@ class MetricsStore:
         with self._conn:
             self._conn.execute(
                 "INSERT INTO predictions "
-                "(prediction_id, model_name, version, predicted_label, confidence, stage, features, true_label, timestamp, labeled_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "(prediction_id, model_name, version, predicted_label, confidence, stage, features, true_label, timestamp, labeled_at, latency_ms) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     record.prediction_id, record.model_name, record.version, record.predicted_label,
                     record.confidence, record.stage.value, json.dumps(record.features),
-                    record.true_label, record.timestamp, record.labeled_at,
+                    record.true_label, record.timestamp, record.labeled_at, record.latency_ms,
                 ),
             )
 
@@ -104,7 +105,7 @@ class MetricsStore:
         self, model_name: str, version: int, since: float, stage: DeploymentStage | None = None
     ) -> list[PredictionRecord]:
         query = (
-            "SELECT prediction_id, predicted_label, confidence, stage, features, true_label, timestamp, labeled_at "
+            "SELECT prediction_id, predicted_label, confidence, stage, features, true_label, timestamp, labeled_at, latency_ms "
             "FROM predictions WHERE model_name=? AND version=? AND timestamp>=? AND true_label IS NOT NULL"
         )
         params: list = [model_name, version, since]
@@ -114,6 +115,22 @@ class MetricsStore:
         cur = self._conn.cursor()
         cur.execute(query, params)
         return [self._row_to_prediction(model_name, version, row) for row in cur.fetchall()]
+
+    def get_average_latency_ms(
+        self, model_name: str, version: int, since: float, stage: DeploymentStage | None = None
+    ) -> float | None:
+        """None (not 0.0) when nothing in the window has a measured
+        latency -- same "absent means unmeasured, not instant" reasoning
+        `PredictionRecord.latency_ms`'s own docstring gives."""
+        query = "SELECT AVG(latency_ms) FROM predictions WHERE model_name=? AND version=? AND timestamp>=? AND latency_ms IS NOT NULL"
+        params: list = [model_name, version, since]
+        if stage is not None:
+            query += " AND stage=?"
+            params.append(stage.value)
+        cur = self._conn.cursor()
+        cur.execute(query, params)
+        row = cur.fetchone()
+        return row[0] if row and row[0] is not None else None
 
     def get_confidence_values(
         self, model_name: str, version: int, since: float, stage: DeploymentStage | None = None
@@ -141,11 +158,11 @@ class MetricsStore:
 
     @staticmethod
     def _row_to_prediction(model_name: str, version: int, row: tuple) -> PredictionRecord:
-        prediction_id, predicted_label, confidence, stage, features_json, true_label, timestamp, labeled_at = row
+        prediction_id, predicted_label, confidence, stage, features_json, true_label, timestamp, labeled_at, latency_ms = row
         return PredictionRecord(
             model_name=model_name, version=version, prediction_id=prediction_id, predicted_label=predicted_label,
             confidence=confidence, stage=DeploymentStage(stage), features=json.loads(features_json),
-            true_label=true_label, timestamp=timestamp, labeled_at=labeled_at,
+            true_label=true_label, timestamp=timestamp, labeled_at=labeled_at, latency_ms=latency_ms,
         )
 
     # ------------------------------------------------------------------ metric snapshots

@@ -43,6 +43,14 @@ logger = logging.getLogger("dashboard.data_store")
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
+# system_health() tuning -- see that method's own docstring for why
+# status/freshness stay mtime-based while events_last_hour is computed
+# from the records' own timestamps.
+_HEALTH_FRESH_SECONDS = 300
+_HEALTH_WINDOW_SECONDS = 3600
+_HEALTH_TAIL_BYTES = 262_144  # 256KB -- see _tail_read_lines
+_HEALTH_FUTURE_TOLERANCE_SECONDS = 60  # small clock-skew allowance, not a license to fabricate "live" data
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -71,6 +79,66 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError:
                 continue
     return records
+
+
+def _tail_read_lines(path: Path, max_bytes: int) -> list[str]:
+    """Reads at most the last `max_bytes` of `path`, not the whole file --
+    system_health() only needs recent records to compute an hourly event
+    rate, and these pipeline files are append-only, so recent events are
+    always at the end. Bounds the read regardless of total file size,
+    rather than re-parsing a multi-megabyte JSONL on every health-check
+    poll (the dashboard polls this endpoint every few seconds). The
+    first line read after seeking mid-file is discarded, since the seek
+    almost certainly landed inside it rather than at its start."""
+    size = path.stat().st_size
+    with open(path, "rb") as fh:
+        if size > max_bytes:
+            fh.seek(size - max_bytes)
+            fh.readline()
+        raw_lines = fh.readlines()
+    lines = []
+    for raw in raw_lines:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _count_events_last_hour(path: Path, now: datetime) -> int:
+    """Real per-record event count in the trailing hour, from each
+    record's own `timestamp` field. Never raises and never fabricates --
+    a malformed line, a record with no/unparseable timestamp, an empty
+    file, or a missing file all just contribute zero, the same
+    honest-degradation contract every other reader in this module
+    already follows. Handles a naive (no-offset) timestamp by assuming
+    UTC rather than crashing when compared against an aware `now`, and
+    tolerates a slightly-future timestamp (clock skew) via
+    `_HEALTH_FUTURE_TOLERANCE_SECONDS` instead of silently dropping it."""
+    if not path.exists():
+        return 0
+    try:
+        if path.stat().st_size == 0:
+            return 0
+        lines = _tail_read_lines(path, _HEALTH_TAIL_BYTES)
+    except OSError:
+        return 0
+
+    window_start = now - timedelta(seconds=_HEALTH_WINDOW_SECONDS)
+    future_cutoff = now + timedelta(seconds=_HEALTH_FUTURE_TOLERANCE_SECONDS)
+    count = 0
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        ts = _parse_ts(record.get("timestamp"))
+        if ts is None:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if window_start <= ts <= future_cutoff:
+            count += 1
+    return count
 
 
 class _FileTailPosition:
@@ -497,6 +565,16 @@ class DataStore:
         return clusters
 
     def system_health(self) -> dict[str, Any]:
+        """Per-service health, each decided purely from that service's own
+        telemetry file -- never from `self._is_demo` (a flag about the
+        *alert* data this store is currently serving, unrelated to any one
+        pipeline stage's individual health -- see this class's own
+        docstring) and never from whether a process/container happens to
+        be running, which this file-based dashboard has no way to observe
+        at all. A missing or empty file honestly reports "unknown", never
+        a fabricated "healthy" -- and one service's missing file (e.g.
+        detections.jsonl before threat-detection-engine has ever run)
+        must never affect another service's independently-computed status."""
         now = datetime.now(timezone.utc)
         checks = [
             ("collection-engine", self.paths.raw_events),
@@ -507,19 +585,16 @@ class DataStore:
         ]
         services = []
         for name, path in checks:
-            if self._is_demo:
-                # Nothing real is running — report "unknown" honestly rather
-                # than fabricating a fake "healthy" status for services this
-                # dashboard has no evidence about.
-                services.append({"service": name, "status": "unknown", "last_event_at": None, "events_last_hour": 0})
-                continue
-            if not path.exists():
+            if not path.exists() or path.stat().st_size == 0:
                 services.append({"service": name, "status": "unknown", "last_event_at": None, "events_last_hour": 0})
                 continue
             mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
             age_seconds = (now - mtime).total_seconds()
-            status = "healthy" if age_seconds < 300 else "stale"
-            services.append(
-                {"service": name, "status": status, "last_event_at": mtime.isoformat(timespec="seconds").replace("+00:00", "Z"), "events_last_hour": 0}
-            )
+            status = "healthy" if age_seconds < _HEALTH_FRESH_SECONDS else "stale"
+            services.append({
+                "service": name,
+                "status": status,
+                "last_event_at": mtime.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "events_last_hour": _count_events_last_hour(path, now),
+            })
         return {"services": services, "is_demo_data": self._is_demo}

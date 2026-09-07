@@ -60,6 +60,18 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 CREATE INDEX IF NOT EXISTS idx_findings_lookup ON findings (entity_type, entity_id, detected_at);
 CREATE INDEX IF NOT EXISTS idx_findings_category ON findings (category, detected_at);
+
+CREATE TABLE IF NOT EXISTS entity_relationships (
+    entity_type_a TEXT NOT NULL,
+    entity_id_a TEXT NOT NULL,
+    entity_type_b TEXT NOT NULL,
+    entity_id_b TEXT NOT NULL,
+    co_occurrence_count INTEGER NOT NULL,
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    PRIMARY KEY (entity_type_a, entity_id_a, entity_type_b, entity_id_b)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_relationships_last_seen ON entity_relationships (last_seen);
 """
 
 
@@ -195,6 +207,56 @@ class UEBAStore:
         rows = self._conn.execute(query, params).fetchall()
         return [
             {"entity_type": row[0], "entity_id": row[1], "total_score": row[2], "isolation_forest_score": row[3], "scored_at": row[4]}
+            for row in rows
+        ]
+
+    # -- relationships ------------------------------------------------------
+
+    def save_relationship(
+        self, entity_type_a: EntityType, entity_id_a: str, entity_type_b: EntityType, entity_id_b: str, *, seen_at: float,
+    ) -> None:
+        """Upserts one co-occurrence edge between two entities that were
+        both touched by the same event -- the entity-graph's raw
+        material. The pair is canonicalized (sorted) before storage so
+        the same real-world relationship, observed in either extraction
+        order, always accumulates onto one row rather than splitting
+        across two mirror-image rows."""
+        a = (entity_type_a.value, entity_id_a)
+        b = (entity_type_b.value, entity_id_b)
+        (type_a, id_a), (type_b, id_b) = (a, b) if a <= b else (b, a)
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO entity_relationships
+                       (entity_type_a, entity_id_a, entity_type_b, entity_id_b, co_occurrence_count, first_seen, last_seen)
+                   VALUES (?, ?, ?, ?, 1, ?, ?)
+                   ON CONFLICT (entity_type_a, entity_id_a, entity_type_b, entity_id_b)
+                   DO UPDATE SET co_occurrence_count = co_occurrence_count + 1, last_seen = excluded.last_seen""",
+                (type_a, id_a, type_b, id_b, seen_at, seen_at),
+            )
+
+    def entity_graph(self, since: float | None = None, limit: int = 300) -> list[dict]:
+        """The most recently active co-occurrence edges -- callers turn
+        this directly into a graph's edge list; each endpoint doubles as
+        a node. `since` scopes the graph to recent activity (e.g. the
+        last few days) rather than every relationship this process has
+        ever observed, so a long-running deployment's graph stays
+        readable instead of accumulating forever."""
+        query = (
+            "SELECT entity_type_a, entity_id_a, entity_type_b, entity_id_b, co_occurrence_count, first_seen, last_seen "
+            "FROM entity_relationships"
+        )
+        params: list = []
+        if since is not None:
+            query += " WHERE last_seen >= ?"
+            params.append(since)
+        query += " ORDER BY last_seen DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(query, params).fetchall()
+        return [
+            {
+                "entity_type_a": row[0], "entity_id_a": row[1], "entity_type_b": row[2], "entity_id_b": row[3],
+                "co_occurrence_count": row[4], "first_seen": row[5], "last_seen": row[6],
+            }
             for row in rows
         ]
 

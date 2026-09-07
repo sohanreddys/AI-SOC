@@ -166,6 +166,7 @@ export interface MetricSnapshotInfo {
   false_positive_rate: number;
   false_negative_rate: number;
   computed_at: number;
+  avg_latency_ms: number | null;
 }
 
 export type DriftType = "data" | "concept" | "prediction";
@@ -230,6 +231,26 @@ export interface UEBAFindingInfo {
   severity_points: number;
   evidence: Record<string, unknown>;
   detected_at: number;
+}
+
+export interface UEBAGraphNode {
+  id: string;
+  entity_type: UEBAEntityType;
+  entity_id: string;
+  total_score: number;
+  isolation_forest_score: number | null;
+}
+
+export interface UEBAGraphEdge {
+  source: string;
+  target: string;
+  weight: number;
+  last_seen: number;
+}
+
+export interface UEBAEntityGraph {
+  nodes: UEBAGraphNode[];
+  edges: UEBAGraphEdge[];
 }
 
 // Mirrors services/explainable-ai/explainable_ai/models.py's AlertExplanation

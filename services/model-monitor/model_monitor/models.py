@@ -76,6 +76,17 @@ class PredictionRecord:
     true_label: str | None = None
     timestamp: float = field(default_factory=time.time)
     labeled_at: float | None = None
+    #: Wall-clock inference time for this single prediction, in
+    #: milliseconds -- captured at the same call site as `confidence`
+    #: (the scoring path already knows both the instant it starts and
+    #: the instant it has an answer), not reconstructed after the fact.
+    #: Optional because not every caller measures it, and an absent
+    #: latency should read as "not measured," not "instant." Placed
+    #: last, not next to `confidence` where it conceptually belongs, so
+    #: every existing positional `PredictionRecord(...)` call site (two
+    #: in this module's own tests) keeps working unchanged -- this is a
+    #: pure addition, not a reordering.
+    latency_ms: float | None = None
 
 
 @dataclass(slots=True)

@@ -78,6 +78,69 @@ class UEBAReader:
         finally:
             conn.close()
 
+    def entity_graph(self, since: float | None = None, limit: int = 300) -> dict[str, Any]:
+        """Nodes + edges for the entity relationship graph -- a
+        deliberate minimal duplicate of `ueba-engine/ueba_engine/
+        store.py`'s own `entity_graph()` query, same per-service
+        isolation convention as every other reader method here. Each
+        edge's two endpoints double as nodes (deduplicated), with the
+        node's risk pulled from `entity_scores` in the same query pass
+        rather than a second round trip per node."""
+        conn = self._connect()
+        if conn is None:
+            return {"nodes": [], "edges": []}
+        try:
+            query = (
+                "SELECT entity_type_a, entity_id_a, entity_type_b, entity_id_b, co_occurrence_count, first_seen, last_seen "
+                "FROM entity_relationships"
+            )
+            params: list[Any] = []
+            if since is not None:
+                query += " WHERE last_seen >= ?"
+                params.append(since)
+            query += " ORDER BY last_seen DESC LIMIT ?"
+            params.append(limit)
+            edge_rows = conn.execute(query, params).fetchall()
+
+            node_keys: set[tuple[str, str]] = set()
+            edges = []
+            for row in edge_rows:
+                node_keys.add((row["entity_type_a"], row["entity_id_a"]))
+                node_keys.add((row["entity_type_b"], row["entity_id_b"]))
+                edges.append({
+                    "source": f'{row["entity_type_a"]}:{row["entity_id_a"]}',
+                    "target": f'{row["entity_type_b"]}:{row["entity_id_b"]}',
+                    "weight": row["co_occurrence_count"],
+                    "last_seen": row["last_seen"],
+                })
+
+            risk_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            if node_keys:
+                risk_cur = conn.execute(
+                    """SELECT entity_type, entity_id, total_score, isolation_forest_score
+                       FROM entity_scores s
+                       WHERE s.scored_at = (
+                           SELECT MAX(scored_at) FROM entity_scores s2
+                           WHERE s2.entity_type = s.entity_type AND s2.entity_id = s.entity_id
+                       )"""
+                )
+                for row in risk_cur.fetchall():
+                    risk_by_key[(row["entity_type"], row["entity_id"])] = {
+                        "total_score": row["total_score"], "isolation_forest_score": row["isolation_forest_score"],
+                    }
+
+            nodes = [
+                {
+                    "id": f"{entity_type}:{entity_id}", "entity_type": entity_type, "entity_id": entity_id,
+                    "total_score": risk_by_key.get((entity_type, entity_id), {}).get("total_score", 0.0),
+                    "isolation_forest_score": risk_by_key.get((entity_type, entity_id), {}).get("isolation_forest_score"),
+                }
+                for entity_type, entity_id in sorted(node_keys)
+            ]
+            return {"nodes": nodes, "edges": edges}
+        finally:
+            conn.close()
+
     def recent_findings(
         self, entity_type: str | None = None, entity_id: str | None = None,
         category: str | None = None, limit: int = 100,

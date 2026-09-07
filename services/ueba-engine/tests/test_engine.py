@@ -131,6 +131,26 @@ def test_collect_training_windows_does_not_touch_live_state(tmp_path):
     store.close()
 
 
+def test_ingest_event_records_relationships_between_co_occurring_entities(tmp_path):
+    store, engine = _engine(tmp_path)
+    engine.ingest_event(_process_event(0.0, host="wksta-1", user="alice"))
+    graph = store.entity_graph()
+    # this one process_start event names HOST(wksta-1), DEVICE(wksta-1), USER(alice),
+    # PROCESS(bash), and APPLICATION(bash) together -- every distinct pair among
+    # them is a real, immediate co-occurrence edge, not something a window close waits for.
+    pairs = {frozenset((f'{r["entity_type_a"]}:{r["entity_id_a"]}', f'{r["entity_type_b"]}:{r["entity_id_b"]}')) for r in graph}
+    assert frozenset(("host:wksta-1", "user:alice")) in pairs
+    store.close()
+
+
+def test_relationships_are_recorded_even_when_no_window_closes(tmp_path):
+    store, engine = _engine(tmp_path, window_seconds=10_000.0)
+    scores = engine.ingest_event(_process_event(0.0))
+    assert scores == []  # window nowhere near closing
+    assert len(store.entity_graph()) > 0  # but the relationship was still recorded immediately
+    store.close()
+
+
 def test_credential_abuse_finding_surfaces_through_full_pipeline(tmp_path):
     store, engine = _engine(tmp_path, window_seconds=10.0)
     # build five trusted, quiet baseline windows for alice's login_failure_count

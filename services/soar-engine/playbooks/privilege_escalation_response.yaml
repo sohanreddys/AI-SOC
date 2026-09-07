@@ -3,6 +3,15 @@
 # always approval-gated regardless of severity. A Jira ticket is opened
 # alongside it so there's a durable record even though the action
 # itself can't be undone if it turns out to be the wrong call.
+#
+# File 12: `pid`/`process_name` reference the nested Detection.process
+# dict's own `pid`/`name` fields (threat-detection-engine/detection/
+# models.py: process: dict[str, Any] | None, shaped like {"pid":..,
+# "name":.., "ppid":.., "exe":.., "cmdline":..} -- see tests/
+# factories.py). Previously both params read the bare, un-navigable
+# `{{detection.process}}`, which the old flat-only template resolver
+# could only stringify as a whole dict -- kill_process's own
+# `int(raw_pid)` conversion would then fail on that string.
 playbook_id: privilege-escalation-response
 name: Privilege escalation response
 description: >
@@ -17,8 +26,8 @@ steps:
   - step_id: kill
     action: kill_process
     params:
-      pid: "{{detection.process}}"
-      process_name: "{{detection.process}}"
+      pid: "{{detection.process.pid}}"
+      process_name: "{{detection.process.name}}"
     requires_approval: true
     description: Send SIGKILL to the escalated process -- irreversible, always approval-gated
   - step_id: ticket

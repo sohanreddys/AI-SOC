@@ -208,6 +208,16 @@ class ApprovalRequest:
     decided_by: str | None = None
     decided_at: float | None = None
     reason: str | None = None
+    # The authenticated principal that triggered the run this approval
+    # belongs to (soar_engine.auth.principal_from_role(...), or
+    # SYSTEM_TRIGGER_WORKER_PRINCIPAL for an automated run) -- never a
+    # client-supplied `actor` string. None for rows created before this
+    # field existed (see store.py's migration) or when authorization was
+    # fully unconfigured at request time; self-approval comparison
+    # treats None as "cannot be proven to be the same principal," not as
+    # a wildcard match, matching the brief's instruction not to invent
+    # historical identities.
+    requested_by: str | None = None
 
 
 @dataclass

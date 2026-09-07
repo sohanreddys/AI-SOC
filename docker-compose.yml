@@ -108,6 +108,19 @@ services:
       # a request for an explanation before explainable-ai is ready
       # degrades to a 503 from that one route, not a startup failure here.
       AISOC_EXPLAINABLE_AI_URL: ${AISOC_EXPLAINABLE_AI_URL:-http://explainable-ai:8002}
+      # soar-engine's own Docker-network hostname/port -- was missing
+      # entirely before this line, meaning this API's soar_client fell
+      # back to load_soar_engine_url()'s local-dev default
+      # (http://localhost:8010), which inside this container's own
+      # network namespace never reaches the soar-engine container at
+      # all. Same pattern as AISOC_EXPLAINABLE_AI_URL above.
+      AISOC_SOAR_ENGINE_URL: ${AISOC_SOAR_ENGINE_URL:-http://soar-engine:8010}
+      # soar-engine now requires this on every route except /health (see
+      # that service's own auth.py) -- the exact same value must be set
+      # on soar-engine's own environment block below, sourced from this
+      # one .env variable so there's a single value to rotate, not two
+      # independently-drifting secrets.
+      AISOC_SOAR_ENGINE_TOKEN: ${AISOC_SOAR_ENGINE_TOKEN:-}
       # Shared-secret bearer token gating every route except /healthz and
       # /api/ping -- see app/auth.py. Left unset, the API logs a startup
       # warning and runs with no authentication (fine for local demo use,
@@ -200,6 +213,23 @@ services:
   threat-detection-engine:
     <<: *python_service_defaults
     build: ./services/threat-detection-engine
+    environment:
+      # File 14 -- off by default, matching soar-engine's own File 13
+      # convention (and this project's "optional infra degrades
+      # gracefully" pattern generally). detections.jsonl (already
+      # written unconditionally via the volume-mounted /data/logs) stays
+      # the primary, always-on output regardless of this setting -- see
+      # detection/kafka_publisher.py's module docstring. Not added to
+      # `depends_on` below: the `kafka` service is itself opt-in
+      # (profiles: [streaming]), and forcing this service to depend on
+      # it would break the default, non-streaming `docker compose up`
+      # path. Same AISOC_KAFKA_BOOTSTRAP_SERVERS/AISOC_KAFKA_TOPIC
+      # variable names soar-engine's own block already uses -- one
+      # shared value per variable across both services, not a second,
+      # producer-specific name.
+      AISOC_KAFKA_ENABLED: ${AISOC_KAFKA_ENABLED:-false}
+      AISOC_KAFKA_BOOTSTRAP_SERVERS: ${AISOC_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      AISOC_KAFKA_TOPIC: ${AISOC_KAFKA_TOPIC:-aisoc.detections.events}
     depends_on: [log-normalization-engine]
 
   ai-engine:
@@ -258,12 +288,34 @@ services:
   soar-engine:
     <<: *python_service_defaults
     build: ./services/soar-engine
-    ports:
-      - "${AISOC_SOAR_ENGINE_PORT:-8010}:8010"
+    # No host `ports:` mapping -- see docs/ENTERPRISE_SECURITY_REVIEW_II.md
+    # §2, C1: this was the only backend sidecar with a published host
+    # port, and with it soar-engine's authentication (auth.py)/RBAC
+    # (Role/Permission) were the *only* layer between the open internet
+    # and a service that can trigger real playbook runs and approve
+    # destructive actions. Every legitimate caller reaches this service
+    # through soc-dashboard-api's authenticated proxy over the Docker
+    # network (AISOC_SOAR_ENGINE_URL=http://soar-engine:8010, set on
+    # that service above) -- nothing needs a host-published port for
+    # that path to work. The container still listens on 8010 inside the
+    # Docker network (Dockerfile's EXPOSE/CMD, this block's own
+    # healthcheck below) -- only the host-to-container publish is gone.
     volumes:
       - aisoc_logs:/data/logs
       - aisoc_soar_engine:/data/soar_engine
     environment:
+      # Same value as soc-dashboard-api's AISOC_SOAR_ENGINE_TOKEN above --
+      # one .env entry, referenced by both services, so there is a single
+      # secret to rotate rather than two that can silently drift apart.
+      # Unset (the default) means this service's own auth.py enforces
+      # nothing, matching every other opt-in-when-unset credential in
+      # this project.
+      AISOC_SOAR_ENGINE_TOKEN: ${AISOC_SOAR_ENGINE_TOKEN:-}
+      # Same value soc-dashboard-api uses above -- one trusted-origins
+      # list for both services (see soar_engine/config.py's
+      # allowed_origins(), which reuses that service's own parsing
+      # verbatim), not a second CORS variable to configure separately.
+      AISOC_CORS_ORIGINS: ${AISOC_CORS_ORIGINS:-}
       AISOC_SOAR_SLACK_WEBHOOK_URL: ${AISOC_SOAR_SLACK_WEBHOOK_URL:-}
       AISOC_SOAR_TEAMS_WEBHOOK_URL: ${AISOC_SOAR_TEAMS_WEBHOOK_URL:-}
       AISOC_SOAR_JIRA_BASE_URL: ${AISOC_SOAR_JIRA_BASE_URL:-}
@@ -273,7 +325,40 @@ services:
       AISOC_SOAR_SERVICENOW_INSTANCE_URL: ${AISOC_SOAR_SERVICENOW_INSTANCE_URL:-}
       AISOC_SOAR_SERVICENOW_USERNAME: ${AISOC_SOAR_SERVICENOW_USERNAME:-}
       AISOC_SOAR_SERVICENOW_PASSWORD: ${AISOC_SOAR_SERVICENOW_PASSWORD:-}
-    depends_on: [threat-detection-engine]
+      # File 7 -- same Redis, same variable soc-dashboard-api's
+      # LiveNotifier already uses (see that service's block above), not
+      # a second AISOC_SOAR_REDIS_URL pointed at the same container.
+      # Unset means rate limiting degrades to a bounded local fallback
+      # for AUTH/READ and fails closed (503) for WRITE/APPROVE -- see
+      # soar_engine/rate_limit.py's module docstring.
+      AISOC_REDIS_URL: ${AISOC_REDIS_URL:-redis://redis:6379/0}
+      AISOC_SOAR_RATE_LIMIT_ENABLED: ${AISOC_SOAR_RATE_LIMIT_ENABLED:-true}
+      AISOC_SOAR_AUTH_RATE_LIMIT: ${AISOC_SOAR_AUTH_RATE_LIMIT:-10/60}
+      AISOC_SOAR_READ_RATE_LIMIT: ${AISOC_SOAR_READ_RATE_LIMIT:-120/60}
+      AISOC_SOAR_WRITE_RATE_LIMIT: ${AISOC_SOAR_WRITE_RATE_LIMIT:-30/60}
+      AISOC_SOAR_APPROVAL_RATE_LIMIT: ${AISOC_SOAR_APPROVAL_RATE_LIMIT:-20/60}
+      # File 13 -- off by default: TriggerWorker keeps tailing
+      # detections.jsonl (AISOC_SOAR_DETECTIONS_PATH above) unless this is
+      # explicitly turned on. Not added to `depends_on` below -- the
+      # `kafka` service is itself opt-in (profiles: [streaming]), and
+      # forcing soar-engine to depend on it would break the default,
+      # non-streaming `docker compose up` path. Inspection found nothing
+      # in this repo currently publishes to AISOC_KAFKA_TOPIC in
+      # production (see soar_engine/detection_source.py's own docstring),
+      # so this is wired and ready, not yet operationally meaningful --
+      # enable manually (`--profile streaming` and this flag) once a real
+      # producer exists.
+      AISOC_KAFKA_ENABLED: ${AISOC_KAFKA_ENABLED:-false}
+      # Same variable name kafka-streaming-layer/streaming_sdk/config.py
+      # already uses -- reused verbatim (see detection_source.py).
+      AISOC_KAFKA_BOOTSTRAP_SERVERS: ${AISOC_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      AISOC_KAFKA_TOPIC: ${AISOC_KAFKA_TOPIC:-aisoc.detections.events}
+      AISOC_KAFKA_CONSUMER_GROUP: ${AISOC_KAFKA_CONSUMER_GROUP:-soar-engine}
+    depends_on:
+      threat-detection-engine:
+        condition: service_started
+      redis:
+        condition: service_healthy
     # The three `pf`/`dscl`-backed actions (isolate_endpoint, block_ip,
     # disable_account) need real root to mutate firewall/account state --
     # this container deliberately does NOT run privileged or add

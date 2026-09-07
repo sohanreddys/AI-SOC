@@ -9,6 +9,7 @@ from __future__ import annotations
 import httpx
 from fastapi import Request
 
+from .circuit_breaker import CircuitBreaker
 from .data_store import DataStore
 from .model_monitor_reader import ModelMonitorReader
 from .ueba_reader import UEBAReader
@@ -28,6 +29,10 @@ def get_ueba_reader(request: Request) -> UEBAReader:
 
 def get_explain_client(request: Request) -> httpx.Client:
     return request.app.state.explain_client
+
+
+def get_explain_circuit_breaker(request: Request) -> CircuitBreaker:
+    return request.app.state.explain_circuit_breaker
 
 
 def get_soar_client(request: Request) -> httpx.Client:

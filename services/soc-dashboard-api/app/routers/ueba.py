@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+import time
+
 from fastapi import APIRouter, Depends, Query
 
 from ..deps import get_ueba_reader
-from ..schemas import EntityRiskInfo, EntityScoreInfo, UEBAFindingInfo
+from ..schemas import EntityRiskInfo, EntityScoreInfo, UEBAEntityGraph, UEBAFindingInfo
 from ..ueba_reader import UEBAReader
 
 router = APIRouter(prefix="/api/ueba", tags=["ueba"])
+
+
+@router.get("/graph", response_model=UEBAEntityGraph)
+def entity_graph(
+    window_hours: float = Query(168.0, ge=1.0, le=24 * 90.0),
+    limit: int = Query(300, ge=1, le=2000),
+    reader: UEBAReader = Depends(get_ueba_reader),
+) -> UEBAEntityGraph:
+    since = time.time() - window_hours * 3600.0
+    return UEBAEntityGraph(**reader.entity_graph(since, limit))
 
 
 @router.get("/entities", response_model=list[EntityRiskInfo])

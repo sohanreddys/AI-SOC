@@ -63,6 +63,14 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("AISOC_SOAR_ENGINE_DB", str(tmp_path / "soar.db"))
     monkeypatch.setenv("AISOC_SOAR_ENGINE_QUARANTINE_DIR", str(tmp_path / "quarantine"))
     monkeypatch.setenv("AISOC_SOAR_DETECTIONS_PATH", str(tmp_path / "detections.jsonl"))
+    # File 11: a nonexistent directory, so bootstrap() (now wired into
+    # service.py's real lifespan) takes its harmless no-op path instead
+    # of seeding the 5 real sample playbooks into every test's store --
+    # every existing test written before File 11 assumes a store that
+    # starts empty. Tests that specifically want real bootstrap behavior
+    # (tests/test_bootstrap.py's TestStartupIntegration) override this
+    # back to the real playbooks/ directory themselves.
+    monkeypatch.setenv("AISOC_SOAR_SAMPLE_PLAYBOOKS_DIR", str(tmp_path / "playbooks-not-used-in-tests"))
     return tmp_path
 
 

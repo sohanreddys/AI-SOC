@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+from .bootstrap import ensure_default_model_registered
 from .models import DeploymentStage
 from .pipeline import MonitoringService
 from .registry import ModelRegistry
@@ -21,7 +22,18 @@ logger = logging.getLogger("model_monitor.main")
 
 
 def _default_data_dir() -> Path:
-    return Path(os.environ.get("AISOC_MODEL_MONITOR_DATA_DIR", "/data/model_monitor"))
+    # /data/model_monitor is only writable inside the container this
+    # service's own Dockerfile builds (docker-compose.yml always sets
+    # AISOC_MODEL_MONITOR_DATA_DIR explicitly, so this default never
+    # actually runs there). Outside Docker, with no env var set, fall
+    # back to this service's own repo-relative data/ dir -- the same
+    # path soc-dashboard-api/app/config.py's load_model_monitor_paths()
+    # already defaults to on its side, so an unconfigured local run of
+    # both services agrees on the same files with zero setup.
+    env_value = os.environ.get("AISOC_MODEL_MONITOR_DATA_DIR")
+    if env_value:
+        return Path(env_value)
+    return Path(__file__).resolve().parent.parent / "data"
 
 
 def _build_service(data_dir: Path) -> MonitoringService:
@@ -99,6 +111,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
     immediately under `restart: unless-stopped`.
     """
     service = _build_service(_default_data_dir())
+    if ensure_default_model_registered(service):
+        logger.info("bootstrapped a default model -- Model Monitoring dashboard now has real data to show")
     stop = threading.Event()
 
     def _handle(signum, _frame) -> None:

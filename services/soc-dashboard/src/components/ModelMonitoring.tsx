@@ -141,13 +141,18 @@ export function ModelMonitoring() {
         {selectedVersionInfo && <StageBadge stage={selectedVersionInfo.stage} />}
       </div>
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-4">
         <MetricCard label="Precision" value={latestMetrics ? latestMetrics.precision.toFixed(3) : "—"} />
         <MetricCard label="Recall" value={latestMetrics ? latestMetrics.recall.toFixed(3) : "—"} />
         <MetricCard label="F1 Score" value={latestMetrics ? latestMetrics.f1.toFixed(3) : "—"} />
         <MetricCard label="ROC-AUC" value={latestMetrics?.roc_auc != null ? latestMetrics.roc_auc.toFixed(3) : "—"} />
         <MetricCard label="False Positive Rate" value={latestMetrics ? latestMetrics.false_positive_rate.toFixed(3) : "—"} />
         <MetricCard label="False Negative Rate" value={latestMetrics ? latestMetrics.false_negative_rate.toFixed(3) : "—"} />
+        <MetricCard label="Predictions" value={latestMetrics ? latestMetrics.n_samples.toLocaleString() : "—"} />
+        <MetricCard
+          label="Avg Latency"
+          value={latestMetrics?.avg_latency_ms != null ? `${latestMetrics.avg_latency_ms.toFixed(2)}ms` : "—"}
+        />
       </div>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

@@ -1,6 +1,11 @@
-# No third-party runtime dependencies — same reasoning as the normalization
-# engine: rule matching, windowed correlation, risk scoring, and rotation
-# are all pure standard library.
+# File 14 -- only ever imported when --kafka-enabled/AISOC_KAFKA_ENABLED
+# is set (detection/kafka_publisher.py lazy-imports confluent_kafka
+# itself); the file-based detections.jsonl path (the reason this file was
+# previously "no third-party runtime dependencies -- rule matching,
+# windowed correlation, risk scoring, and rotation are all pure standard
+# library") is completely unaffected either way. Same client library
+# kafka-streaming-layer and soar-engine (File 13) already standardized on.
+confluent-kafka>=2.5,<3
 
 # dev/test only
 pytest>=8.0,<9
